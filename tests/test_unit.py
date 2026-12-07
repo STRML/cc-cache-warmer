@@ -282,6 +282,153 @@ class AgyTranscriptAndStateTest(unittest.TestCase):
         handoff.write_text("   \n", encoding="utf-8")
         self.assertIsNone(hcw.find_fresh_handoff_sentinel(str(proj), now - 5))
 
+    def test_pre_invocation_preserves_handoff_pending_across_tool_calls(self):
+        """agy fires PreInvocation before every model call in a turn (tool-use loop).
+        Subsequent PreInvocations of our own handoff turn must NOT drop handoff_pending."""
+        sdir = self.td / "session-multi"
+        sdir.mkdir()
+        tpath = self.td / "t-multi.jsonl"
+        hp = hcw.handoff_prompt()
+        records = [
+            {
+                "step_index": 10,
+                "source": "USER_EXPLICIT",
+                "type": "USER_INPUT",
+                "created_at": "2026-12-07T15:00:00Z",
+                "content": "<USER_REQUEST>\nwork on ui\n</USER_REQUEST>",
+            },
+        ]
+        tpath.write_text("\n".join(json.dumps(r) for r in records) + "\n", encoding="utf-8")
+        (sdir / "last_user_step").write_text("10", encoding="utf-8")
+        (sdir / "pending").write_text(hp, encoding="utf-8")
+        (sdir / "pending_pings").write_text("1", encoding="utf-8")
+        (sdir / "sent_at").write_text("2026-12-07T15:40:07Z", encoding="utf-8")
+        (sdir / "handoff_pending").write_text(json.dumps({"armed_since": 1.0, "cwd": "/tmp"}), encoding="utf-8")
+        (sdir / "pings").write_text("0", encoding="utf-8")
+
+        # PreInvocation #1: transcript hasn't flushed step 11 yet; matched via payload_prompt.
+        hcw.on_agy_pre_invocation("multi", sdir, {"conversationId": "multi", "lastUserInput": hp}, str(tpath))
+        self.assertFalse((sdir / "pending").exists())
+        self.assertTrue((sdir / "handoff_pending").exists())
+        self.assertTrue((sdir / "quiet").exists())
+        self.assertEqual(hcw.read_int_file(sdir / "pings", -1), 1)
+        self.assertEqual(hcw.read_str_file(sdir / "own_turn"), hp)
+
+        # PreInvocation #2: transcript now flushed step 11 with hp (delayed flush).
+        records.append(
+            {
+                "step_index": 11,
+                "source": "USER_EXPLICIT",
+                "type": "USER_INPUT",
+                "created_at": "2026-12-07T15:40:08Z",
+                "content": f"<USER_REQUEST>\n{hp}\n</USER_REQUEST>",
+            }
+        )
+        tpath.write_text("\n".join(json.dumps(r) for r in records) + "\n", encoding="utf-8")
+        hcw.on_agy_pre_invocation("multi", sdir, {"conversationId": "multi", "lastUserInput": hp}, str(tpath))
+        self.assertTrue((sdir / "handoff_pending").exists())
+        self.assertTrue((sdir / "quiet").exists())
+        self.assertEqual(hcw.read_int_file(sdir / "pings", -1), 1)
+        self.assertEqual(hcw.read_int_file(sdir / "last_user_step", -1), 11)
+
+        # PreInvocation #3..#5: further tool calls in the same handoff turn (step_idx == last_seen).
+        for payload in (
+            {"conversationId": "multi", "lastUserInput": hp},
+            {"conversationId": "multi"},
+        ):
+            hcw.on_agy_pre_invocation("multi", sdir, payload, str(tpath))
+            self.assertTrue((sdir / "handoff_pending").exists())
+            self.assertTrue((sdir / "quiet").exists())
+            self.assertEqual(hcw.read_int_file(sdir / "pings", -1), 1)
+
+        # Real user interruption mid-handoff STILL cancels handoff_pending and resets pings.
+        hcw.on_agy_pre_invocation(
+            "multi", sdir, {"conversationId": "multi", "lastUserInput": "wait stop"}, str(tpath)
+        )
+        self.assertFalse((sdir / "handoff_pending").exists())
+        self.assertFalse((sdir / "own_turn").exists())
+        self.assertEqual(hcw.read_int_file(sdir / "pings", -1), 0)
+
+    def test_pre_invocation_recap_prompt_in_fresh_session(self):
+        sdir = self.td / "session-fresh"
+        tpath = self.td / "t-fresh.jsonl"
+        records = [
+            {
+                "step_index": 0,
+                "source": "USER_EXPLICIT",
+                "type": "USER_INPUT",
+                "created_at": "2026-12-07T15:42:00Z",
+                "content": f"<USER_REQUEST>\n{hcw.HANDOFF_RECAP_PROMPT}\n</USER_REQUEST>",
+            }
+        ]
+        tpath.write_text("\n".join(json.dumps(r) for r in records) + "\n", encoding="utf-8")
+
+        hcw.on_agy_pre_invocation(
+            "fresh", sdir, {"conversationId": "fresh", "lastUserInput": hcw.HANDOFF_RECAP_PROMPT}, str(tpath)
+        )
+        self.assertTrue((sdir / "quiet").exists())
+        self.assertEqual(hcw.read_int_file(sdir / "pings", -1), 1)  # cfg["pings"]=0 -> 1 (done)
+        self.assertEqual(hcw.read_int_file(sdir / "last_user_step", -1), 0)
+
+        # User's next real prompt resets pings back to 0 so normal warming/handoff resumes.
+        records.append(
+            {
+                "step_index": 3,
+                "source": "USER_EXPLICIT",
+                "type": "USER_INPUT",
+                "created_at": "2026-12-07T16:00:00Z",
+                "content": "<USER_REQUEST>\nresume\n</USER_REQUEST>",
+            }
+        )
+        tpath.write_text("\n".join(json.dumps(r) for r in records) + "\n", encoding="utf-8")
+        hcw.on_agy_pre_invocation(
+            "fresh", sdir, {"conversationId": "fresh", "lastUserInput": "resume"}, str(tpath)
+        )
+        self.assertEqual(hcw.read_int_file(sdir / "pings", -1), 0)
+        self.assertFalse((sdir / "quiet").exists())
+
+    def test_deliver_agy_recap_after_clear_guards(self):
+        os.environ["HARNESS_CACHE_WARMER_SETTLE"] = "0.05"
+        sentinel = self.td / "pending.path"
+        sentinel.write_text("/tmp/handoff.md", encoding="utf-8")
+        empty_screen = "\n".join(["─" * 40, "> ", "─" * 40])
+        typed_screen = "\n".join(["─" * 40, f"> {hcw.HANDOFF_RECAP_PROMPT}", "─" * 40])
+        draft_screen = "\n".join(["─" * 40, "> user started typing", "─" * 40])
+
+        # Happy path: empty box -> settle -> type recap -> exact read-back -> Enter.
+        with (
+            mock.patch.object(hcw, "process_started", return_value="start"),
+            mock.patch.object(hcw, "read_screen", side_effect=[empty_screen, empty_screen, typed_screen]),
+            mock.patch.object(hcw, "type_text", return_value=True) as m_type,
+            mock.patch.object(hcw, "press_enter", return_value=True) as m_enter,
+        ):
+            ok = hcw.deliver_agy_recap_after_clear("A1", "cmux", "S1", 123, "start", sentinel)
+        self.assertTrue(ok)
+        m_type.assert_called_once_with("cmux", "S1", hcw.HANDOFF_RECAP_PROMPT)
+        m_enter.assert_called_once_with("cmux", "S1")
+
+        # User already typed a draft during settle -> aborts without typing.
+        with (
+            mock.patch.object(hcw, "process_started", return_value="start"),
+            mock.patch.object(hcw, "read_screen", side_effect=[empty_screen, draft_screen]),
+            mock.patch.object(hcw, "type_text") as m_type2,
+            mock.patch.object(hcw, "press_enter") as m_enter2,
+        ):
+            ok2 = hcw.deliver_agy_recap_after_clear("A1", "cmux", "S1", 123, "start", sentinel)
+        self.assertFalse(ok2)
+        m_type2.assert_not_called()
+        m_enter2.assert_not_called()
+
+        # Sentinel already consumed by user -> aborts without typing.
+        sentinel.unlink()
+        with (
+            mock.patch.object(hcw, "process_started", return_value="start"),
+            mock.patch.object(hcw, "type_text") as m_type3,
+        ):
+            ok3 = hcw.deliver_agy_recap_after_clear("A1", "cmux", "S1", 123, "start", sentinel)
+        self.assertFalse(ok3)
+        m_type3.assert_not_called()
+
 
 class DeliverConcurrencyTest(unittest.TestCase):
     def setUp(self):

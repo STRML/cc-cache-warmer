@@ -165,9 +165,18 @@ class HandoffLoadTest(unittest.TestCase):
         self.assertIn("injectSteps", out)
         step = out["injectSteps"][0]["systemMessage"]
         self.assertIn(handoff, step["systemMessage"])
-        self.assertIn("Handoff loaded", step["metadata"]["user_markdown"])
-        self.assertIn("feature x", step["metadata"]["user_markdown"])
+        self.assertNotIn("metadata", step)
         self.assertFalse(os.path.exists(sentinel))
+
+    def test_agy_utility_prompt_does_not_steal_sentinel(self):
+        _, sentinel = self.arm(self.repo)
+        out = self.run_hook(
+            self.repo,
+            harness="agy",
+            extra_payload={"lastUserInput": 'Current tab title: "recover disk space"\nRecent user messages:'},
+        )
+        self.assertEqual(out, {})
+        self.assertTrue(os.path.exists(sentinel))
 
     def test_agy_auto_detected_without_flag(self):
         handoff, sentinel = self.arm(self.repo)
@@ -208,6 +217,49 @@ class HandoffLoadTest(unittest.TestCase):
         )
         self.assertEqual(out, {})
         self.assertTrue(os.path.exists(sentinel))
+
+    def test_agy_idle_recap_via_last_user_input_stays_non_acting(self):
+        handoff, sentinel = self.arm(self.repo)
+        recap_prompt = (
+            "[cache-warmer] Handoff auto-loaded after idle clear. "
+            "Reply with a brief 1-line recap of where we left off and wait for my next message - "
+            "do not run tools, edit files, or start Next steps yet."
+        )
+        out = self.run_hook(
+            self.repo,
+            harness="agy",
+            extra_payload={"lastUserInput": recap_prompt},
+        )
+        step = out["injectSteps"][0]["systemMessage"]
+        self.assertIn(handoff, step["systemMessage"])
+        self.assertIn("do NOT call any tools", step["systemMessage"])
+        self.assertNotIn("metadata", step)
+        self.assertFalse(os.path.exists(sentinel))
+
+    def test_agy_idle_recap_via_transcript_fallback_stays_non_acting(self):
+        handoff, sentinel = self.arm(self.repo)
+        tpath = os.path.join(self.home, "transcript.jsonl")
+        with open(tpath, "w", encoding="utf-8") as f:
+            f.write(
+                json.dumps(
+                    {
+                        "step_index": 0,
+                        "type": "USER_INPUT",
+                        "source": "USER_EXPLICIT",
+                        "content": "<USER_REQUEST>\n[cache-warmer] Handoff auto-loaded after idle clear.\n</USER_REQUEST>",
+                    }
+                )
+                + "\n"
+            )
+        out = self.run_hook(
+            self.repo,
+            harness="agy",
+            extra_payload={"transcriptPath": tpath},
+        )
+        step = out["injectSteps"][0]["systemMessage"]
+        self.assertIn(handoff, step["systemMessage"])
+        self.assertIn("do NOT call any tools", step["systemMessage"])
+        self.assertFalse(os.path.exists(sentinel))
 
     def test_second_invocation_is_idempotent(self):
         handoff, _ = self.arm(self.repo)

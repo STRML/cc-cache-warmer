@@ -20,6 +20,46 @@ import time
 
 TTL_SECONDS = 24 * 3600
 WORKTREE_PATH_RE = re.compile(r"/\.gemini/antigravity[^/]*/worktrees/")
+IDLE_RECAP_PREFIX = "[cache-warmer] Handoff auto-loaded"
+UTILITY_PROMPT_PREFIXES = ("Current tab title:",)
+
+
+def _extract_user_request(text: str) -> str:
+    if not isinstance(text, str):
+        return ""
+    m = re.search(r"<USER_REQUEST>\s*(.*?)\s*</USER_REQUEST>", text, re.DOTALL)
+    return (m.group(1) if m else text).strip()
+
+
+def _agy_first_prompt(data: dict) -> str:
+    raw = data.get("lastUserInput") or data.get("last_user_input")
+    if isinstance(raw, str) and raw.strip():
+        return _extract_user_request(raw)
+    for key in ("transcriptPath", "transcript_path"):
+        tpath = data.get(key)
+        if isinstance(tpath, str) and tpath.strip() and os.path.isfile(tpath.strip()):
+            try:
+                with open(tpath.strip(), "rb") as f:
+                    head = f.read(8192).decode("utf-8", errors="replace")
+                for line in head.splitlines():
+                    line = line.strip()
+                    if not line:
+                        continue
+                    entry = json.loads(line)
+                    if isinstance(entry, dict) and str(entry.get("type") or "").upper() == "USER_INPUT":
+                        return _extract_user_request(str(entry.get("content") or ""))
+            except Exception:
+                pass
+    return ""
+
+
+def _agy_is_idle_recap(data: dict) -> bool:
+    return _agy_first_prompt(data).startswith(IDLE_RECAP_PREFIX)
+
+
+def _agy_is_utility_prompt(data: dict) -> bool:
+    prompt = _agy_first_prompt(data)
+    return bool(prompt) and any(prompt.startswith(prefix) for prefix in UTILITY_PROMPT_PREFIXES)
 
 
 def pending_dir() -> str:
@@ -225,7 +265,7 @@ def main(argv: list[str] | None = None) -> None:
             empty_exit(harness)
         raw_cwd = data.get("cwd") or os.getcwd()
     else:
-        if agy_is_subagent(data):
+        if agy_is_subagent(data) or _agy_is_utility_prompt(data):
             empty_exit(harness)
         if "source" in data and data.get("source") not in ("clear", "startup", "", None):
             empty_exit(harness)
@@ -277,16 +317,40 @@ def main(argv: list[str] | None = None) -> None:
         if directive
         else "immediately continue from the handoff's Next steps"
     )
-    context = (
-        f"A handoff (armed {age_str}) was pending for this directory and "
-        "has been auto-loaded below. On the user's next message — even a bare "
-        f"'resume'/'go' — {recap_line}{first_move}: act on them, don't re-summarize "
-        "the whole handoff back. Read any "
-        "referenced files before acting. Subagents the handoff marks running may "
-        "still be alive under the same IDs; check their output locations before "
-        "redoing their work."
-        f"\n\n--- HANDOFF ({handoff_path}) ---\n{handoff}"
-    )
+    is_idle_recap = harness == "agy" and _agy_is_idle_recap(data)
+    if is_idle_recap:
+        topic_paren = f" ({topic})" if topic else ""
+        context = (
+            f"A handoff (armed {age_str}) was pending for this directory and "
+            "has been auto-loaded below after an idle /clear. For THIS message only, "
+            f"reply with a brief one-line recap naming what we were working on{topic_paren} "
+            "and where we left off, then stop and wait for the user — do NOT call any tools, "
+            "edit files, or start Next steps yet. On the user's next message — even a bare "
+            f"'resume'/'go' — {first_move}: act on them, don't re-summarize "
+            "the whole handoff back. Read any "
+            "referenced files before acting. Subagents the handoff marks running may "
+            "still be alive under the same IDs; check their output locations before "
+            "redoing their work."
+            f"\n\n--- HANDOFF ({handoff_path}) ---\n{handoff}"
+        )
+    else:
+        idle_recap_note = (
+            " If the triggering message is a [cache-warmer] idle auto-load recap request, "
+            "obey it: reply with only a brief one-line recap and wait without calling tools "
+            "or acting on Next steps until the user replies."
+            if harness == "agy"
+            else ""
+        )
+        context = (
+            f"A handoff (armed {age_str}) was pending for this directory and "
+            "has been auto-loaded below. On the user's next message — even a bare "
+            f"'resume'/'go' — {recap_line}{first_move}: act on them, don't re-summarize "
+            "the whole handoff back. Read any "
+            "referenced files before acting. Subagents the handoff marks running may "
+            "still be alive under the same IDs; check their output locations before "
+            f"redoing their work.{idle_recap_note}"
+            f"\n\n--- HANDOFF ({handoff_path}) ---\n{handoff}"
+        )
 
     if harness == "claude":
         print(
@@ -301,10 +365,9 @@ def main(argv: list[str] | None = None) -> None:
             )
         )
     else:
-        user_md = (
-            f"**Handoff loaded ({age_str}){topic_suffix}.** "
-            f"Say `resume` to pick up where you left off.\n\n`{handoff_path}`"
-        )
+        # Omit `metadata` (e.g. user_markdown): agy's hookcaller ScrubInternalFields
+        # panics ("type mismatch: cannot convert string to message") on map<string, string>
+        # values in SessionStart injectSteps and drops the entire hook response.
         print(
             json.dumps(
                 {
@@ -312,7 +375,6 @@ def main(argv: list[str] | None = None) -> None:
                         {
                             "systemMessage": {
                                 "systemMessage": context,
-                                "metadata": {"user_markdown": user_md},
                             }
                         }
                     ]

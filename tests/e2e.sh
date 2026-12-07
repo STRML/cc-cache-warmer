@@ -441,7 +441,7 @@ wait_fire
 check 47 "agy compact sends /compact and returns {} on hook" \
   eval "[ \"\$(cat '$T/out.json')\" = '{}' ] && grep -q '^send --surface SURF-1 /compact' '$FAKE_LOG' && has_log 'compact'"
 
-# Row 48: agy handoff flow -> sentinel armed -> Stop triggers /clear -> agy SessionStart emits injectSteps.
+# Row 48: agy handoff flow -> multi-step PreInvocation keeps handoff_pending -> Stop triggers /clear + read-only recap -> agy SessionStart emits non-acting injectSteps.
 setup r48
 export HARNESS_CACHE_WARMER_DATA="$T/data"
 export AGY_PID=$CLAUDE_PID
@@ -451,11 +451,16 @@ agy_transcript 250000
 agy_hook Stop >/dev/null; wait_fire
 sent=$(cat "$T/data/A1/pending" 2>/dev/null) || sent=""
 [ -n "$sent" ] && agy_hook PreInvocation "$(python3 -c 'import json,sys; print(json.dumps({"lastUserInput":sys.argv[1]}))' "$sent")" >/dev/null
+# Simulate tool-call loop PreInvocation #2 and #3 after transcript records the handoff prompt.
+python3 -c 'import datetime,json,sys; print(json.dumps({"step_index":3,"source":"USER_EXPLICIT","type":"USER_INPUT","created_at":datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),"content":"<USER_REQUEST>\n"+sys.argv[1]+"\n</USER_REQUEST>"}))' "$sent" >>"$TR"
+[ -n "$sent" ] && agy_hook PreInvocation "$(python3 -c 'import json,sys; print(json.dumps({"lastUserInput":sys.argv[1]}))' "$sent")" >/dev/null
+[ -n "$sent" ] && agy_hook PreInvocation "$(python3 -c 'import json,sys; print(json.dumps({"lastUserInput":sys.argv[1]}))' "$sent")" >/dev/null
 arm_handoff_sentinel "$PROJ"
-agy_hook Stop >/dev/null; sleep $((FLUSH + SETTLE + 3))
-printf '{"conversationId":"A2","hookEventName":"SessionStart","cwd":"%s"}\n' "$PROJ" | python3 "$LOADER" --harness agy >"$T/agy_loaded.json"
-check 48 "agy handoff writes, clears, and SessionStart injects injectSteps" \
-  eval "grep -q '^send --surface SURF-1 .*Idle handoff:' '$FAKE_LOG' && grep -q '^send --surface SURF-1 /clear' '$FAKE_LOG' && has_log 'handoff: cleared' && grep -q 'injectSteps' '$T/agy_loaded.json' && grep -q 'idle-work-20261207.md' '$T/agy_loaded.json'"
+agy_hook Stop >/dev/null; sleep $((FLUSH + SETTLE + SETTLE + 4))
+recap_line=$(grep -m1 '^send --surface SURF-1 \[cache-warmer\] Handoff auto-loaded' "$FAKE_LOG" | sed 's/^send --surface SURF-1 //')
+python3 -c 'import json,sys; print(json.dumps({"conversationId":"A2","hookEventName":"SessionStart","cwd":sys.argv[1],"lastUserInput":sys.argv[2]}))' "$PROJ" "$recap_line" | python3 "$LOADER" --harness agy >"$T/agy_loaded.json"
+check 48 "agy handoff survives tool-call PreInvocations, clears, sends read-only recap, and SessionStart injects non-acting injectSteps" \
+  eval "grep -q '^send --surface SURF-1 .*Idle handoff:' '$FAKE_LOG' && grep -q '^send --surface SURF-1 /clear' '$FAKE_LOG' && grep -q '^send --surface SURF-1 \[cache-warmer\] Handoff auto-loaded' '$FAKE_LOG' && has_log 'handoff: cleared' && has_log 'handoff: loaded recap' && grep -q 'injectSteps' '$T/agy_loaded.json' && grep -q 'do NOT call any tools' '$T/agy_loaded.json' && grep -q 'idle-work-20261207.md' '$T/agy_loaded.json'"
 
 # Row 49: agy screen shows active spinner above input box.
 setup r49

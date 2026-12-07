@@ -43,6 +43,11 @@ from pathlib import Path
 from typing import Any
 
 WARM_PROMPT = "[cache-warmer] Keep-alive ping to hold the prompt cache. Reply with only: ok"
+HANDOFF_RECAP_PROMPT = (
+    "[cache-warmer] Handoff auto-loaded after idle clear. "
+    "Reply with a brief 1-line recap of where we left off and wait for my next message - "
+    "do not run tools, edit files, or start Next steps yet."
+)
 LOG_MAX_BYTES = 1_000_000
 SENTINEL_TTL_SECONDS = 24 * 3600
 
@@ -1137,6 +1142,7 @@ def on_stop(harness: str, sid: str, sdir: Path, payload: dict, transcript: str) 
 
     with session_lock(sdir):
         sdir.mkdir(parents=True, exist_ok=True)
+        unlink_quiet(sdir / "own_turn")
         # Dismiss cmux notification from our own ping, /compact, or handoff turn.
         since = read_str_file(sdir / "quiet")
         if since:
@@ -1233,6 +1239,7 @@ def on_agy_pre_invocation(sid: str, sdir: Path, payload: dict, transcript: str) 
                 (sdir / "pings").write_text(pending_pings, encoding="utf-8")
                 unlink_quiet(pending_pings_path)
             unlink_quiet(sdir / "pending")
+            (sdir / "own_turn").write_text(pending, encoding="utf-8")
             sent_at = sdir / "sent_at"
             if sent_at.exists():
                 try:
@@ -1246,11 +1253,18 @@ def on_agy_pre_invocation(sid: str, sdir: Path, payload: dict, transcript: str) 
                     (sdir / "pings").write_text(str(cfg["pings"] + 1), encoding="utf-8")
             return
 
-        # Real user turn: cancel pending timer and any in-flight idle handoff auto-clear.
-        kill_timers(sdir)
-        unlink_quiet(sdir / "pending_pings")
-        unlink_quiet(sdir / "sent_at")
-        unlink_quiet(sdir / "handoff_pending")
+        # PreInvocation fires before EVERY model call inside a turn (each tool-use loop
+        # iteration), not just once per user prompt. Preserve handoff_pending / quiet / pings
+        # across subsequent invocations of our own turn (and delayed transcript flushes of it).
+        own_turn = read_str_file(sdir / "own_turn")
+        if own_turn:
+            if step_idx > last_seen and transcript_prompt == own_turn:
+                (sdir / "last_user_step").write_text(str(step_idx), encoding="utf-8")
+                return
+            if step_idx == last_seen and (
+                not payload_prompt or payload_prompt == own_turn or payload_prompt == transcript_prompt
+            ):
+                return
 
         if step_idx > last_seen:
             new_prompt = transcript_prompt
@@ -1258,6 +1272,25 @@ def on_agy_pre_invocation(sid: str, sdir: Path, payload: dict, transcript: str) 
             new_prompt = payload_prompt
         else:
             new_prompt = ""
+
+        # Fresh post-/clear session receiving our read-only handoff recap trigger:
+        # arm quiet for its cmux notification and mark done so an idle session with low
+        # min_tokens doesn't re-handoff in a loop; the user's next real prompt resets pings=0.
+        if new_prompt == HANDOFF_RECAP_PROMPT or payload_prompt == HANDOFF_RECAP_PROMPT:
+            now_iso = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+            (sdir / "quiet").write_text(now_iso, encoding="utf-8")
+            (sdir / "own_turn").write_text(HANDOFF_RECAP_PROMPT, encoding="utf-8")
+            if step_idx > last_seen:
+                (sdir / "last_user_step").write_text(str(step_idx), encoding="utf-8")
+            (sdir / "pings").write_text(str(cfg["pings"] + 1), encoding="utf-8")
+            return
+
+        # Real user turn: cancel pending timer and any in-flight idle handoff auto-clear.
+        kill_timers(sdir)
+        unlink_quiet(sdir / "own_turn")
+        unlink_quiet(sdir / "pending_pings")
+        unlink_quiet(sdir / "sent_at")
+        unlink_quiet(sdir / "handoff_pending")
 
         if new_prompt in ("/compact", "/clear"):
             unlink_quiet(sdir / "pending")
@@ -1674,7 +1707,7 @@ def run_clear_handoff(
             _clear_handoff_pending()
             log_line(harness, sid, "skip: handoff sentinel gone")
             return
-        _, handoff_path = found
+        sentinel_path, handoff_path = found
 
         with session_lock(sdir):
             if not sdir.is_dir() or not still_current(sdir) or read_gen(sdir) != my_gen:
@@ -1697,14 +1730,112 @@ def run_clear_handoff(
         )
         if not sent:
             return
+        log_line(harness, sid, f"handoff: cleared ({handoff_path})")
+        if harness == "agy":
+            # agy's SessionStart only runs on the first user message in the new session,
+            # not on /clear itself. Send a read-only recap prompt so the handoff loads
+            # immediately and shows a 1-line recap while staying idle.
+            deliver_agy_recap_after_clear(sid, mux, pane, owner_pid, owner_start, sentinel_path)
+            return
         if mux == "cmux":
             with session_lock(sdir):
                 need_quiet = sdir.is_dir() and read_gen(sdir) == my_gen and (sdir / "pending").exists()
             if need_quiet:
                 spawn_detached(["quiet", str(sdir), harness, pane, now_iso])
-        log_line(harness, sid, f"handoff: cleared ({handoff_path})")
     finally:
         unlink_quiet(timer_marker)
+
+
+def deliver_agy_recap_after_clear(
+    sid: str,
+    mux: str,
+    pane: str,
+    owner_pid: int,
+    owner_start: str,
+    sentinel_path: Path,
+) -> bool:
+    """Wait for `/clear` to settle into an empty box, then trigger a read-only handoff load."""
+    deadline = time.monotonic() + max(2.0, settle_seconds() * 5.0)
+    cleared = False
+    while time.monotonic() < deadline:
+        if not owner_start or process_started(owner_pid) != owner_start:
+            log_line("agy", sid, "skip: agy exited")
+            return False
+        if not sentinel_path.exists():
+            log_line("agy", sid, "skip: handoff already loaded")
+            return False
+        screen = read_screen(mux, pane)
+        if screen is not None:
+            box, busy = parse_input_box(screen)
+            if box is not None and not busy and not input_text_from_box(box):
+                cleared = True
+                break
+        time.sleep(0.25)
+
+    if not cleared:
+        log_line("agy", sid, "skip: clear did not settle")
+        return False
+
+    time.sleep(settle_seconds())
+    if not owner_start or process_started(owner_pid) != owner_start:
+        log_line("agy", sid, "skip: agy exited")
+        return False
+    if not sentinel_path.exists():
+        log_line("agy", sid, "skip: handoff already loaded")
+        return False
+    screen = read_screen(mux, pane)
+    if screen is None:
+        log_line("agy", sid, "skip: cannot read screen")
+        return False
+    box, busy = parse_input_box(screen)
+    if box is None:
+        log_line("agy", sid, "skip: cannot read screen")
+        return False
+    if busy:
+        log_line("agy", sid, "skip: agent busy")
+        return False
+    if input_text_from_box(box):
+        log_line("agy", sid, "skip: draft in input")
+        return False
+
+    if mux == "hc":
+        status = hc_submit("agy", sid, pane, HANDOFF_RECAP_PROMPT)
+        if status == "ok":
+            log_line("agy", sid, "handoff: loaded recap")
+            return True
+        return False
+
+    if not type_text(mux, pane, HANDOFF_RECAP_PROMPT):
+        log_line("agy", sid, "error: send failed")
+        return False
+
+    if not owner_start or process_started(owner_pid) != owner_start:
+        log_line("agy", sid, "skip: agy exited")
+        return False
+    if not sentinel_path.exists():
+        log_line("agy", sid, "skip: handoff already loaded")
+        return False
+
+    matched = False
+    for _ in range(10):
+        screen2 = read_screen(mux, pane)
+        if screen2 is not None:
+            box2, busy2 = parse_input_box(screen2)
+            if box2 is not None and not busy2 and box_holds_exact(box2, HANDOFF_RECAP_PROMPT):
+                matched = True
+                break
+        time.sleep(0.2)
+
+    if not matched:
+        log_line("agy", sid, "abort: input changed, recap left unsent")
+        return False
+
+    if not press_enter(mux, pane):
+        log_line("agy", sid, "error: send failed")
+        return False
+
+    log_line("agy", sid, "handoff: loaded recap")
+    return True
 
 
 def run_quiet(sdir_str: str, harness: str, surface: str, since_iso: str) -> None:

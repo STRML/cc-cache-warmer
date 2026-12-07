@@ -8,7 +8,9 @@ Keep an idle Claude Code or Antigravity (`agy`) session's prompt cache warm for 
 Stop hook ──▶ kill old timer
               ├─ handoff_pending exists? ──▶ spawn clear-handoff worker:
               │                              wait 2 s, verify fresh sentinel + non-empty handoff,
-              │                              guards pass? ─▶ type /clear ─▶ SessionStart loads handoff
+              │                              guards pass? ─▶ type /clear
+              │                                (Claude: SessionStart loads immediately;
+              │                                 agy: wait for empty box ─▶ send read-only recap prompt so SessionStart loads & waits)
               └─ otherwise ──▶ spawn timer:
                                wait 2 s for transcript flush, check min_tokens (+ TTL on Claude),
                                sleep(delay) ─▶ guards pass? ─▶ re-read config:
@@ -88,7 +90,7 @@ SessionStart ──▶ hooks/handoff-load.py atomically claims ~/.claude/tmp/pen
 | 45 | `action=handoff`, handoff turn fails to arm sentinel | does not type `/clear` | clears session and loses context | log `skip: handoff not armed`, no `/clear` |
 | 46 | `action=handoff`, user sends real message mid-handoff | cancels `handoff_pending`, resets count | clears active user turn | no `/clear` |
 | 47 | `agy` Stop with >= 200k tokens, `pings=0`, `action=compact` | types `/compact` into `>` box | `agy` box not parsed | log `compact`, outputs `{}` |
-| 48 | `agy` Stop with `action=handoff`, handoff turn arms sentinel | sends handoff prompt, verifies sentinel on Stop, types `/clear`, `SessionStart` injects `injectSteps` | `agy` never loads handoff | log `handoff: cleared`, `injectSteps` emitted |
+| 48 | `agy` Stop with `action=handoff`, multi-step handoff turn arms sentinel | keeps `handoff_pending` across tool-call `PreInvocation`s, verifies sentinel on Stop, types `/clear`, sends read-only recap prompt so `SessionStart` emits non-acting `injectSteps` | `PreInvocation` #2 drops `handoff_pending` or session sits un-cleared / blank | log `handoff: cleared` + `handoff: loaded recap`, non-acting `injectSteps` emitted |
 | 49 | `agy` screen shows braille spinner above input box | skips | types into busy turn | log `skip: agent busy` |
 | 50 | `agy` transcript ends with `CHECKPOINT` | context tokens = 0, skips | re-compacts already-compacted session | log `skip: small context` |
 | 51 | `agy` subagent or swarm worker | skips silently | subagent types into parent pane or steals sentinel | no send, no log |
