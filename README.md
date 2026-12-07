@@ -97,6 +97,7 @@ Environment variables override the config file (useful for one-off sessions or t
 - `HARNESS_CACHE_WARMER_DISABLED` (`1` | `0`)
 - `HARNESS_CACHE_WARMER_DATA` (state & `warmer.log` directory)
 - `HARNESS_CACHE_WARMER_CONFIG` (path to `config.json`)
+- `HARNESS_CACHE_WARMER_HC_HOLD` (seconds before dropping a held `hc send`, default `5`; `CC_CACHE_WARMER_HC_HOLD` also works)
 
 Legacy `CC_CACHE_WARMER_*` and `AGY_AUTO_COMPACT_*` environment variables still work as per-harness overrides.
 

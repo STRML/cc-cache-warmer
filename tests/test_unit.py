@@ -2,10 +2,12 @@ import importlib.machinery
 import importlib.util
 import json
 import os
+import signal
 import tempfile
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 BIN_PATH = Path(__file__).resolve().parent.parent / "bin" / "harness-cache-warmer"
 _loader = importlib.machinery.SourceFileLoader("harness_cache_warmer", str(BIN_PATH))
@@ -279,6 +281,228 @@ class AgyTranscriptAndStateTest(unittest.TestCase):
         os.utime(sentinel, (now, now))
         handoff.write_text("   \n", encoding="utf-8")
         self.assertIsNone(hcw.find_fresh_handoff_sentinel(str(proj), now - 5))
+
+
+class DeliverConcurrencyTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.td = Path(self.tmp.name)
+        self.old_env = os.environ.copy()
+        for k in list(os.environ):
+            if k.startswith(("HARNESS_CACHE_WARMER_", "CC_CACHE_WARMER_", "AGY_AUTO_COMPACT_")):
+                os.environ.pop(k, None)
+        os.environ["HARNESS_CACHE_WARMER_CONFIG"] = str(self.td / "missing-config.json")
+        os.environ["HARNESS_CACHE_WARMER_DATA"] = str(self.td / "data")
+        os.environ["HC_TERMINAL_ID"] = "pane-1"
+        os.environ["CLAUDE_PID"] = str(os.getpid())
+        self.kill_patcher = mock.patch.object(hcw.os, "kill")
+        self.kill_mock = self.kill_patcher.start()
+
+    def tearDown(self):
+        self.kill_patcher.stop()
+        os.environ.clear()
+        os.environ.update(self.old_env)
+        self.tmp.cleanup()
+
+    def _arm_sdir(self, name: str = "S1", pings: int = 0) -> tuple[Path, str]:
+        sdir = self.td / "data" / name
+        sdir.mkdir(parents=True, exist_ok=True)
+        (sdir / "pings").write_text(str(pings), encoding="utf-8")
+        with hcw.session_lock(sdir):
+            gen = hcw.bump_gen(sdir)
+            (sdir / f"timer.{os.getpid()}").touch()
+        return sdir, gen
+
+    def test_hc_hold_seconds_rejects_non_finite(self):
+        for bad in ("inf", "-inf", "nan", "0", "-3", "nope"):
+            os.environ["HARNESS_CACHE_WARMER_HC_HOLD"] = bad
+            self.assertEqual(hcw.hc_hold_seconds(), 5.0, msg=f"bad={bad}")
+        os.environ["HARNESS_CACHE_WARMER_HC_HOLD"] = "1.25"
+        self.assertEqual(hcw.hc_hold_seconds(), 1.25)
+
+    def test_hc_own_prompt_in_flight_commits_without_invalidating(self):
+        sdir, gen = self._arm_sdir("S-own", pings=0)
+
+        def fake_hc_submit(_harness, _sid, _pane, text):
+            # Own UserPromptSubmit fires before hc_submit returns.
+            hcw.on_claude_prompt("S-own", sdir, {"prompt": text})
+            self.assertEqual(hcw.read_int_file(sdir / "pings", -1), 1)
+            self.assertFalse((sdir / "pending").exists())
+            self.assertFalse((sdir / "pending_pings").exists())
+            self.assertTrue((sdir / "quiet").exists())
+            self.assertEqual(hcw.read_gen(sdir), gen)
+            return "ok"
+
+        with mock.patch.object(hcw, "hc_submit", side_effect=fake_hc_submit):
+            ok, _ = hcw.deliver_text(
+                "claude", "S-own", sdir, "", "hc", "pane-1", 0.0, os.getpid(), "start",
+                hcw.WARM_PROMPT, 1, my_gen=gen,
+            )
+
+        self.assertTrue(ok)
+        self.assertEqual(hcw.read_int_file(sdir / "pings", -1), 1)
+        self.assertFalse((sdir / f"timer.{os.getpid()}").exists())
+        self.kill_mock.assert_not_called()
+
+    def test_hc_own_prompt_and_fast_stop_in_flight(self):
+        sdir, gen = self._arm_sdir("S-fast", pings=3)
+
+        def fake_hc_submit(_harness, _sid, _pane, text):
+            # Own prompt commits pings=4, then a fast Stop runs before hc_submit returns.
+            hcw.on_claude_prompt("S-fast", sdir, {"prompt": text})
+            with mock.patch.object(hcw, "spawn_detached") as sp:
+                hcw.on_stop("claude", "S-fast", sdir, {"cwd": str(self.td)}, "")
+                sp.assert_not_called()
+            self.assertNotEqual(hcw.read_gen(sdir), gen)
+            return "ok"
+
+        with mock.patch.object(hcw, "hc_submit", side_effect=fake_hc_submit):
+            ok, _ = hcw.deliver_text(
+                "claude", "S-fast", sdir, "", "hc", "pane-1", 0.0, os.getpid(), "start",
+                "/compact", 4, my_gen=gen,
+            )
+
+        self.assertFalse(ok)
+        self.assertEqual(hcw.read_int_file(sdir / "pings", -1), 4)
+        self.assertFalse((sdir / "pending_pings").exists())
+
+    def test_hc_real_prompt_during_send_leaves_replacement_intact(self):
+        for status in ("cancelled", "ok"):
+            sdir, gen = self._arm_sdir(f"S-real-{status}", pings=2)
+
+            def fake_hc_submit(_harness, _sid, _pane, _text, _sdir=sdir, _status=status):
+                hcw.on_claude_prompt(_sdir.name, _sdir, {"prompt": "real user prompt"})
+                self.assertEqual(hcw.read_int_file(_sdir / "pings", -1), 0)
+                # Simulate a replacement worker arming new state.
+                (_sdir / "pending").write_text("replacement", encoding="utf-8")
+                (_sdir / "sent_at").write_text("new-ts", encoding="utf-8")
+                (_sdir / "handoff_pending").write_text("new-meta", encoding="utf-8")
+                (_sdir / "pings").write_text("1", encoding="utf-8")
+                return _status
+
+            with mock.patch.object(hcw, "hc_submit", side_effect=fake_hc_submit):
+                ok, _ = hcw.deliver_text(
+                    "claude", sdir.name, sdir, "", "hc", "pane-1", 0.0, os.getpid(), "start",
+                    hcw.WARM_PROMPT, 3, handoff_meta="old-meta", my_gen=gen,
+                )
+
+            self.assertFalse(ok)
+            self.kill_mock.assert_called_with(os.getpid(), signal.SIGTERM)
+            self.assertEqual(hcw.read_str_file(sdir / "pending"), "replacement")
+            self.assertEqual(hcw.read_str_file(sdir / "sent_at"), "new-ts")
+            self.assertEqual(hcw.read_str_file(sdir / "handoff_pending"), "new-meta")
+            self.assertEqual(hcw.read_int_file(sdir / "pings", -1), 1)
+
+    def test_non_hc_press_enter_failure_respects_gen_and_rolls_back_when_current(self):
+        # Case 1: replacement starts while press_enter fails -> skip rollback.
+        sdir, gen = self._arm_sdir("S-enter-replaced", pings=1)
+        screen = "\n".join(["─" * 40, f"❯ {hcw.WARM_PROMPT}", "─" * 40])
+
+        def fake_enter_replaced(_mux, _pane):
+            hcw.on_claude_prompt("S-enter-replaced", sdir, {"prompt": "real user"})
+            (sdir / "pending").write_text("new-pending", encoding="utf-8")
+            (sdir / "sent_at").write_text("new-ts", encoding="utf-8")
+            (sdir / "handoff_pending").write_text("new-meta", encoding="utf-8")
+            (sdir / "pings").write_text("2", encoding="utf-8")
+            return False
+
+        with (
+            mock.patch.object(hcw, "type_text", return_value=True),
+            mock.patch.object(hcw, "session_idle", return_value=True),
+            mock.patch.object(hcw, "read_screen", return_value=screen),
+            mock.patch.object(hcw, "press_enter", side_effect=fake_enter_replaced),
+        ):
+            ok, _ = hcw.deliver_text(
+                "claude", "S-enter-replaced", sdir, "", "tmux", "%1", 0.0, os.getpid(), "start",
+                hcw.WARM_PROMPT, 2, handoff_meta="old-meta", my_gen=gen,
+            )
+
+        self.assertFalse(ok)
+        self.assertEqual(hcw.read_int_file(sdir / "pings", -1), 2)
+        self.assertEqual(hcw.read_str_file(sdir / "pending"), "new-pending")
+        self.assertEqual(hcw.read_str_file(sdir / "sent_at"), "new-ts")
+        self.assertEqual(hcw.read_str_file(sdir / "handoff_pending"), "new-meta")
+
+        # Case 2: no intervening prompt -> rolls back pings and cleans pending files.
+        sdir2, gen2 = self._arm_sdir("S-enter-rollback", pings=1)
+        with (
+            mock.patch.object(hcw, "type_text", return_value=True),
+            mock.patch.object(hcw, "session_idle", return_value=True),
+            mock.patch.object(hcw, "read_screen", return_value=screen),
+            mock.patch.object(hcw, "press_enter", return_value=False),
+        ):
+            ok2, _ = hcw.deliver_text(
+                "claude", "S-enter-rollback", sdir2, "", "tmux", "%1", 0.0, os.getpid(), "start",
+                hcw.WARM_PROMPT, 2, handoff_meta="old-meta", my_gen=gen2,
+            )
+
+        self.assertFalse(ok2)
+        self.assertEqual(hcw.read_int_file(sdir2 / "pings", -1), 1)
+        self.assertFalse((sdir2 / "pending").exists())
+        self.assertFalse((sdir2 / "sent_at").exists())
+        self.assertFalse((sdir2 / "handoff_pending").exists())
+
+    def test_session_end_during_in_flight_send_does_not_recreate_sdir(self):
+        for status in ("cancelled", "ok"):
+            sdir, gen = self._arm_sdir(f"S-end-{status}", pings=0)
+
+            def fake_hc_submit(_harness, _sid, _pane, _text, _sdir=sdir, _status=status):
+                hcw.on_session_end("claude", _sdir, {})
+                self.assertFalse(_sdir.exists())
+                return _status
+
+            with mock.patch.object(hcw, "hc_submit", side_effect=fake_hc_submit):
+                ok, _ = hcw.deliver_text(
+                    "claude", sdir.name, sdir, "", "hc", "pane-1", 0.0, os.getpid(), "start",
+                    hcw.WARM_PROMPT, 1, my_gen=gen,
+                )
+
+            self.assertFalse(ok)
+            self.kill_mock.assert_called_with(os.getpid(), signal.SIGTERM)
+            self.assertFalse(sdir.exists())
+
+    def test_hc_submit_held_exiting_zero_on_sigterm_is_not_reported_ok(self):
+        fake_bin = self.td / "bin"
+        fake_bin.mkdir()
+        fake_hc = fake_bin / "hc"
+        fake_hc.write_text(
+            "#!/usr/bin/env python3\n"
+            "import signal, sys, time\n"
+            "signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))\n"
+            "time.sleep(30)\n",
+            encoding="utf-8",
+        )
+        fake_hc.chmod(0o755)
+        os.environ["PATH"] = f"{fake_bin}:{os.environ.get('PATH', '')}"
+        os.environ["HARNESS_CACHE_WARMER_HC_HOLD"] = "0.2"
+
+        status = hcw.hc_submit("claude", "S-sigterm0", "pane-1", "ping")
+        self.assertEqual(status, "held")
+
+        # Also verify external SIGTERM to hc_submit while hc traps SIGTERM and exits 0.
+        os.environ["HARNESS_CACHE_WARMER_HC_HOLD"] = "10"
+        real_kill = self.kill_patcher.temp_original
+        sent = False
+        orig_sleep = hcw.time.sleep
+
+        def trigger_sigterm(secs):
+            nonlocal sent
+            if not sent:
+                sent = True
+                real_kill(os.getpid(), signal.SIGTERM)
+            orig_sleep(secs)
+
+        with mock.patch.object(hcw.time, "sleep", side_effect=trigger_sigterm):
+            status2 = hcw.hc_submit("claude", "S-sigterm0-ext", "pane-1", "ping")
+        self.assertEqual(status2, "cancelled")
+
+    def test_kill_timers_still_signals_workers_if_gen_write_fails(self):
+        sdir, _ = self._arm_sdir("S-gen-fail", pings=0)
+        with mock.patch.object(hcw, "bump_gen", side_effect=OSError("disk full")):
+            with self.assertRaises(OSError):
+                hcw.kill_timers(sdir)
+        self.assertFalse((sdir / f"timer.{os.getpid()}").exists())
+        self.kill_mock.assert_called_with(os.getpid(), signal.SIGTERM)
 
 
 if __name__ == "__main__":

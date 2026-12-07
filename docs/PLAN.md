@@ -83,7 +83,7 @@ SessionStart ──▶ hooks/handoff-load.py atomically claims ~/.claude/tmp/pen
 | 40 | narrow pane splits a word across lines | matches without extra space | mid-word wrapped ping never sends | log `warm 1/3` |
 | 41 | herdr-core (`hc`) terminal | `hc read` + single-call `hc send` | `skip: no supported terminal` | log `warm 1/3` |
 | 42 | `hc` inside cmux | types into `hc` | keys land in cmux surface | no cmux call |
-| 43 | `hc` terminal with a draft in the box | nothing | `hc send` queues behind draft | log `skip: draft in input` |
+| 43 | `hc` terminal with a draft in the box | nothing | the ping is pasted into your draft | log `skip: draft in input` |
 | 44 | `action=handoff` (config.json) on Claude Code, handoff turn arms sentinel | sends handoff prompt, verifies sentinel on Stop, types `/clear` | hangs on modal or never clears | log `handoff` then `handoff: cleared` |
 | 45 | `action=handoff`, handoff turn fails to arm sentinel | does not type `/clear` | clears session and loses context | log `skip: handoff not armed`, no `/clear` |
 | 46 | `action=handoff`, user sends real message mid-handoff | cancels `handoff_pending`, resets count | clears active user turn | no `/clear` |
@@ -93,3 +93,5 @@ SessionStart ──▶ hooks/handoff-load.py atomically claims ~/.claude/tmp/pen
 | 50 | `agy` transcript ends with `CHECKPOINT` | context tokens = 0, skips | re-compacts already-compacted session | log `skip: small context` |
 | 51 | `agy` subagent or swarm worker | skips silently | subagent types into parent pane or steals sentinel | no send, no log |
 | 52 | live config toggle from `compact` to `handoff` while timer sleeps | re-reads `config.json` at fire time, runs handoff | requires restarting sessions | log `handoff` |
+| 53 | `hc send` held on a draft, then you send a prompt | prompt kills timer, whose TERM handler kills the held `hc send` | ping lands in your active turn and resets count | no send |
+| 54 | `hc send` held longer than `HC_HOLD` (5 s) | kills `hc send`, drops ping | held send submits into a later turn | log `abort: hc send held` |
