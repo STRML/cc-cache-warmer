@@ -553,5 +553,22 @@ ok = 0 <= clear_i < rename_i < recap_i and "handoff: renamed (AI Swarm Deslop an
 sys.exit(0 if ok else 1)
 PY
 
+# Row 58: the user prompts in the new session right after /clear; the post-clear rename must not run.
+setup r58
+printf '{"action":"handoff","pings":0}\n' >"$HARNESS_CACHE_WARMER_CONFIG"
+transcript 1h 200000
+printf '{"type":"custom-title","customTitle":"Raw Parts Pricing","sessionId":"S1"}\n' >>"$TR"
+hook Stop; wait_fire
+sent=$(cat "$CLAUDE_PLUGIN_DATA/S1/pending" 2>/dev/null) || sent=""
+[ -n "$sent" ] && hook UserPromptSubmit "$sent"
+arm_handoff_sentinel "$PROJ"
+hook Stop
+for _ in $(seq 60); do grep -q '^send --surface SURF-1 /clear$' "$FAKE_LOG" && break; sleep 0.2; done
+python3 -c 'import json,sys; print(json.dumps({"session_id":"S2","transcript_path":sys.argv[1],"hook_event_name":"UserPromptSubmit","prompt":"what changed overnight","cwd":sys.argv[2]}))' \
+  "$TR" "$PROJ" | "$WARMER" --harness claude UserPromptSubmit
+sleep $((FLUSH + SETTLE + SETTLE + 4))
+check 58 "a user prompt after /clear cancels the pending /rename" \
+  eval "grep -q '^send --surface SURF-1 /clear$' '$FAKE_LOG' && ! grep -q '/rename' '$FAKE_LOG' && [ -z \"\$(ls -A '$CLAUDE_PLUGIN_DATA/_post_clear' 2>/dev/null)\" ]"
+
 echo "$FAILS failed" | tee -a "$RESULTS"
 exit $((FAILS > 0))

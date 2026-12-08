@@ -489,9 +489,10 @@ class SessionTitlePreservationTest(unittest.TestCase):
             "Cache Warmer Handoff bug fix",
             "cache-warmer TTL tuning",
             "Handoff auto-loaded recap is wrong",
+            "[cache-warmer] ping bug fix",
         ):
             self.assertTrue(hcw.is_usable_session_title(good), msg=good)
-        for bad in ("Cache-Warmer Handoff Recap", "cache warmer handoff recap", "[cache-warmer] ping"):
+        for bad in ("Cache-Warmer Handoff Recap", "cache warmer handoff recap"):
             self.assertFalse(hcw.is_usable_session_title(bad), msg=bad)
 
     def test_titled_line_inside_box_is_never_a_bottom_border(self):
@@ -518,19 +519,37 @@ class SessionTitlePreservationTest(unittest.TestCase):
         box2, _ = hcw.parse_input_box(stacked)
         self.assertIsNone(box2)
 
+        narrow_bottom = "\n".join(["─" * 40, "❯ /rename Useful Title", "  extra", "─" * 12, "─" * 40])
+        box3, _ = hcw.parse_input_box(narrow_bottom)
+        self.assertIsNone(box3)
+
     def test_user_prompt_on_the_pane_cancels_the_post_clear_worker(self):
         os.environ["CMUX_SURFACE_ID"] = "SURF-9"
         os.environ.pop("TERM_PROGRAM", None)
         os.environ.pop("HC_TERMINAL_ID", None)
-        claim = hcw.claim_post_clear("claude", "SURF-9")
-        claim.write_text("/rename alpha", encoding="utf-8")
+        ps = mock.patch.object(hcw, "process_started", return_value="start")
+        ps.start()
+        self.addCleanup(ps.stop)
+        claim = hcw.claim_post_clear("claude", "SURF-9", "/rename alpha")
         with mock.patch.object(hcw.os, "kill") as m_kill:
             hcw.cancel_post_clear_workers("claude", "/rename alpha")
+            hcw.cancel_post_clear_workers("claude", "")
             self.assertTrue(claim.exists())
             m_kill.assert_not_called()
             hcw.cancel_post_clear_workers("claude", "a real user prompt")
             self.assertFalse(claim.exists())
             m_kill.assert_called_once_with(os.getpid(), signal.SIGTERM)
+
+        # A stale claim whose PID now belongs to another process is removed, never signaled.
+        stale = hcw.claim_post_clear("claude", "SURF-9", "/rename alpha")
+        with (
+            mock.patch.object(hcw, "process_started", return_value="someone else"),
+            mock.patch.object(hcw.os, "kill") as m_kill2,
+        ):
+            hcw.cancel_post_clear_workers("claude", "a real user prompt")
+        self.assertFalse(stale.exists())
+        m_kill2.assert_not_called()
+        ps.stop()
 
         empty_screen = "\n".join(["─" * 50, "❯ ", "─" * 50])
 
@@ -565,6 +584,7 @@ class SessionTitlePreservationTest(unittest.TestCase):
                     empty_screen, empty_screen,   # /clear settled
                     rename_screen,                # read-back of /rename
                     rename_screen,                # still in box after failed Enter
+                    empty_screen,                 # gone after one more Enter
                     empty_screen, empty_screen,   # settled after retry
                     recap_screen,                 # read-back of recap
                 ],
@@ -576,6 +596,37 @@ class SessionTitlePreservationTest(unittest.TestCase):
         self.assertTrue(ok)
         self.assertEqual(m_type.call_args_list[-1].args, ("cmux", "S1", hcw.HANDOFF_RECAP_PROMPT))
         self.assertEqual(m_enter.call_count, 3)
+
+    def test_rename_eaten_by_autocomplete_after_failed_enter_still_loads_recap(self):
+        os.environ["HARNESS_CACHE_WARMER_SETTLE"] = "0.02"
+        sentinel = self.td / "pending.path"
+        sentinel.write_text("/tmp/handoff.md", encoding="utf-8")
+        rename_cmd = "/rename Title"
+        empty_screen = "\n".join(["─" * 50, "> ", "─" * 50])
+        rename_screen = "\n".join(["─" * 50, f"> {rename_cmd}", "─" * 50])
+        recap_screen = "\n".join(["─" * 50, f"> {hcw.HANDOFF_RECAP_PROMPT}", "─" * 50])
+        with (
+            mock.patch.object(hcw, "process_started", return_value="start"),
+            mock.patch.object(hcw.time, "sleep"),
+            mock.patch.object(
+                hcw,
+                "read_screen",
+                side_effect=[
+                    empty_screen, empty_screen,   # /clear settled
+                    rename_screen,                # read-back of /rename
+                    rename_screen,                # Enter failed
+                    rename_screen,                # retry eaten by autocomplete
+                    empty_screen,                 # third Enter submitted it
+                    empty_screen, empty_screen,   # settled
+                    recap_screen,                 # read-back of recap
+                ],
+            ),
+            mock.patch.object(hcw, "type_text", return_value=True) as m_type,
+            mock.patch.object(hcw, "press_enter", side_effect=[False, True, True, True]),
+        ):
+            ok = hcw.deliver_agy_recap_after_clear("A1", "cmux", "S1", 123, "start", sentinel, title="Title")
+        self.assertTrue(ok)
+        self.assertEqual(m_type.call_args_list[-1].args, ("cmux", "S1", hcw.HANDOFF_RECAP_PROMPT))
 
     def test_failed_rename_still_loads_agy_recap(self):
         os.environ["HARNESS_CACHE_WARMER_SETTLE"] = "0.02"
@@ -672,7 +723,6 @@ class SessionTitlePreservationTest(unittest.TestCase):
         for bad in (
             "Cache-Warmer Handoff Recap",
             "Cache Warmer Handoff Recap",
-            "[cache-warmer] Handoff auto-loaded",
             "New Conversation",
         ):
             (ann_dir / "conv-1.pbtxt").write_text(f'title:"{bad}"\n', encoding="utf-8")

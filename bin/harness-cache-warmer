@@ -72,10 +72,10 @@ GENERIC_SESSION_TITLES = {
     "claude",
     "claude code",
 }
-# Only titles this plugin causes: agy auto-titles the post-clear recap prompt as
-# "Cache-Warmer Handoff Recap", and the prompts themselves start with "[cache-warmer]".
+# The one title this plugin causes: agy auto-titles the post-clear recap prompt as
+# "Cache-Warmer Handoff Recap" (the only shape found in agy's conversation_summaries).
 POISONED_TITLE_RE = re.compile(
-    r"^(?:\[cache[- ]warmer\].*|cache[- ]warmer\s+handoff\s+recap)$",
+    r"^cache[- ]warmer\s+handoff\s+recap$",
     re.IGNORECASE,
 )
 PBTXT_TITLE_RE = re.compile(r'(?m)^[ \t]*title[ \t]*:[ \t]*"((?:[^"\\]|\\.)*)"')
@@ -1123,9 +1123,9 @@ def hc_submit(harness: str, sid: str, pane: str, text: str) -> str:
 def parse_input_box(screen: str) -> tuple[list[str] | None, bool]:
     """Extract input box lines and whether the lines right above show a spinner.
 
-    Walks horizontal-rule pairs from bottom to top and picks the pair whose first
-    line starts with `>` (agy) or `❯` (Claude Code). Returns (None, False) when no
-    input box is visible (e.g. a modal permission dialog).
+    Picks the lowest horizontal-rule pair whose first line starts with `>` (agy) or `❯`
+    (Claude Code). Returns (None, False) when no input box is visible (e.g. a modal
+    permission dialog) or when the screen cannot be read as exactly one box.
     """
     raw_lines = screen.replace("\u00a0", " ").splitlines()
     rule_indices = [
@@ -1134,24 +1134,29 @@ def parse_input_box(screen: str) -> tuple[list[str] | None, bool]:
     if len(rule_indices) < 2:
         return None, False
 
-    chosen: tuple[int, int] | None = None
-    for k in range(len(rule_indices) - 2, -1, -1):
-        top, bot = rule_indices[k], rule_indices[k + 1]
-        if bot <= top + 1 or not RULE_RE.match(raw_lines[bot]):
-            continue
-        if PROMPT_PREFIX_RE.match(raw_lines[top + 1]):
-            chosen = (top, bot)
-            break
-
-    if chosen is None:
+    # The candidate is the lowest rule pair whose first line is a prompt (agy can draw a
+    # background-task bar between rules below the box). It is validated once: a failed check
+    # returns None rather than walking further up, where a line inside the box that imitates
+    # a border could yield a smaller box.
+    pairs = [
+        (rule_indices[k], rule_indices[k + 1])
+        for k in range(len(rule_indices) - 2, -1, -1)
+        if rule_indices[k + 1] > rule_indices[k] + 1
+        and PROMPT_PREFIX_RE.match(raw_lines[rule_indices[k] + 1])
+    ]
+    if not pairs:
+        return None, False
+    top, bot = pairs[0]
+    if not RULE_RE.match(raw_lines[bot]):
+        return None, False
+    # Both edges of a real box are drawn at the pane's full width.
+    if len(raw_lines[top].rstrip()) != len(raw_lines[bot].rstrip()):
+        return None, False
+    # A second prompt line directly under a rule above means a second box-shaped region,
+    # so the text in the box cannot be read safely.
+    if any(PROMPT_PREFIX_RE.match(raw_lines[i + 1]) for i in rule_indices[:-2] if i + 1 < top):
         return None, False
 
-    top, bot = chosen
-    # A real screen has one input box. A prompt-prefixed region directly above this one
-    # means a line inside the box looks like a border, so the box cannot be read safely.
-    above_rules = [i for i in rule_indices if i < top]
-    if above_rules and top > above_rules[-1] + 1 and PROMPT_PREFIX_RE.match(raw_lines[above_rules[-1] + 1]):
-        return None, False
     box: list[str] = []
     for idx in range(top + 1, bot):
         s = raw_lines[idx]
@@ -1443,6 +1448,14 @@ def on_claude_prompt(sid: str, sdir: Path, payload: dict) -> None:
         unlink_quiet(sdir / "sent_at")
         unlink_quiet(sdir / "handoff_pending")
         (sdir / "pings").write_text("0", encoding="utf-8")
+
+
+def agy_prompt_text(payload: dict, transcript: str) -> str:
+    """The user text behind a PreInvocation: the payload's, else the transcript's latest user step."""
+    text = extract_user_request(str(payload.get("lastUserInput") or payload.get("last_user_input") or ""))
+    if text or not transcript:
+        return text
+    return agy_latest_user_step(transcript)[1]
 
 
 def on_agy_pre_invocation(sid: str, sdir: Path, payload: dict, transcript: str) -> None:
@@ -1905,6 +1918,7 @@ def run_clear_handoff(
     owner_pid = int(owner_pid_str) if owner_pid_str.isdigit() else 0
     timer_marker = sdir / f"timer.{os.getpid()}"
     pending_marker = sdir / "handoff_pending"
+    post_claim: Path | None = None
 
     try:
         time.sleep(flush_seconds())
@@ -1957,6 +1971,10 @@ def run_clear_handoff(
                 return
             unlink_quiet(pending_marker)
 
+        # Claim the pane before /clear goes out, so a prompt the user sends right after it
+        # always finds a claim to cancel. "/clear" is this worker's own text.
+        if harness == "agy" or preserved_title:
+            post_claim = claim_post_clear(harness, pane, "/clear")
         sent, now_iso = deliver_text(
             harness,
             sid,
@@ -1980,7 +1998,7 @@ def run_clear_handoff(
             # (so agy's auto-titler does not overwrite it with "Cache-Warmer Handoff..."),
             # then send a read-only recap prompt so the handoff loads and waits.
             deliver_agy_recap_after_clear(
-                sid, mux, pane, owner_pid, owner_start, sentinel_path, title=preserved_title
+                sid, mux, pane, owner_pid, owner_start, sentinel_path, title=preserved_title, claim=post_claim
             )
             return
         if mux == "cmux":
@@ -1989,9 +2007,13 @@ def run_clear_handoff(
             if need_quiet:
                 spawn_detached(["quiet", str(sdir), harness, pane, now_iso])
         if preserved_title:
-            deliver_claude_rename_after_clear(sid, mux, pane, owner_pid, owner_start, preserved_title)
+            deliver_claude_rename_after_clear(
+                sid, mux, pane, owner_pid, owner_start, preserved_title, claim=post_claim
+            )
     finally:
         unlink_quiet(timer_marker)
+        if post_claim is not None:
+            unlink_quiet(post_claim)
 
 
 def post_clear_claim_dir(harness: str) -> Path:
@@ -2002,7 +2024,25 @@ def _pane_key(pane: str) -> str:
     return re.sub(r"[^A-Za-z0-9_-]", "_", pane)
 
 
-def claim_post_clear(harness: str, pane: str) -> Path:
+def _write_claim(claim: Path, text: str) -> bool:
+    try:
+        claim.write_text(
+            json.dumps({"start": process_started(os.getpid()), "text": text}), encoding="utf-8"
+        )
+        return True
+    except OSError:
+        return False
+
+
+def _read_claim(claim: Path) -> dict:
+    try:
+        data = json.loads(claim.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def claim_post_clear(harness: str, pane: str, text: str = "") -> Path:
     """Register this worker against its pane so the next session's prompt hook can cancel it.
 
     `/clear` starts a new session id, so the old session's directory is out of the new
@@ -2011,26 +2051,36 @@ def claim_post_clear(harness: str, pane: str) -> Path:
     d = post_clear_claim_dir(harness)
     d.mkdir(parents=True, exist_ok=True)
     claim = d / f"{_pane_key(pane)}.{os.getpid()}"
-    claim.write_text("", encoding="utf-8")
+    _write_claim(claim, text)
     return claim
 
 
 def cancel_post_clear_workers(harness: str, prompt: str) -> None:
-    """Cancel post-clear workers on this hook's pane, unless `prompt` is the text one is sending."""
+    """Cancel post-clear workers on this hook's pane, unless `prompt` is the text one is sending.
+
+    A hook with no prompt text cannot be told apart from the worker's own submission, so it
+    cancels nothing. The worker's start time is checked before signaling, so a stale claim
+    never reaches a process that reused its PID.
+    """
     term = detect_terminal()
     d = post_clear_claim_dir(harness)
-    if not term or not d.is_dir():
+    if not prompt or not term or not d.is_dir():
         return
     for claim in d.glob(f"{_pane_key(term[1])}.*"):
-        if prompt and read_str_file(claim) == prompt:
+        info = _read_claim(claim)
+        if info.get("text") == prompt:
             continue
         pid_str = claim.name.rsplit(".", 1)[1]
         unlink_quiet(claim)
-        if pid_str.isdigit():
-            try:
-                os.kill(int(pid_str), signal.SIGTERM)
-            except OSError:
-                pass
+        if not pid_str.isdigit():
+            continue
+        start = str(info.get("start") or "")
+        if not start or process_started(int(pid_str)) != start:
+            continue
+        try:
+            os.kill(int(pid_str), signal.SIGTERM)
+        except OSError:
+            pass
 
 
 def _post_clear_guards_ok(
@@ -2112,6 +2162,16 @@ def _box_holds(mux: str, pane: str, text: str) -> bool:
     return box is not None and not busy and box_holds_exact(box, text)
 
 
+def _flush_own_text(mux: str, pane: str, text: str, tries: int = 3) -> bool:
+    """Press Enter while the box holds exactly `text` alone; True once it no longer does."""
+    for _ in range(tries):
+        if not _box_holds(mux, pane, text):
+            return True
+        press_enter(mux, pane)
+        time.sleep(0.4)
+    return not _box_holds(mux, pane, text)
+
+
 def _submit_post_clear_text(
     harness: str,
     sid: str,
@@ -2131,9 +2191,7 @@ def _submit_post_clear_text(
     """
     if not _post_clear_guards_ok(harness, sid, owner_pid, owner_start, claim, sentinel_path):
         return False
-    try:
-        claim.write_text(text, encoding="utf-8")
-    except OSError:
+    if not _write_claim(claim, text):
         return False
     if mux == "hc":
         return hc_submit(harness, sid, pane, text) == "ok"
@@ -2183,12 +2241,14 @@ def deliver_agy_recap_after_clear(
     owner_start: str,
     sentinel_path: Path,
     title: str = "",
+    claim: Path | None = None,
 ) -> bool:
     """Wait for `/clear` to settle, restore session title via `/rename`, then trigger read-only recap.
 
     The rename is best effort: if it cannot be submitted, the recap that loads the handoff still runs.
+    `claim` is normally taken before `/clear` is sent, so no user prompt can fall between them.
     """
-    claim = claim_post_clear("agy", pane)
+    claim = claim or claim_post_clear("agy", pane)
     try:
         return _agy_recap_steps(sid, mux, pane, owner_pid, owner_start, sentinel_path, title, claim)
     finally:
@@ -2216,9 +2276,10 @@ def _agy_recap_steps(
         ):
             log_line("agy", sid, f"handoff: renamed ({clean_title})")
         else:
-            # Our own unsent /rename left in the box would read as a draft and block the recap:
-            # one more Enter submits it; if Enter cannot be pressed, no prompt can be sent.
-            if mux != "hc" and _box_holds(mux, pane, rename_cmd) and not press_enter(mux, pane):
+            # Our own unsent /rename left alone in the box would read as a draft and block the
+            # recap. Enter submits it (a first Enter may only close autocomplete); if it is still
+            # there after three, the pane takes no input and no recap could be sent either.
+            if mux != "hc" and not _flush_own_text(mux, pane, rename_cmd):
                 log_line("agy", sid, "error: send failed")
                 return False
             log_line("agy", sid, "handoff: rename not sent, loading recap anyway")
@@ -2251,13 +2312,14 @@ def deliver_claude_rename_after_clear(
     owner_pid: int,
     owner_start: str,
     title: str,
+    claim: Path | None = None,
 ) -> bool:
     """Wait for `/clear` to settle on Claude Code, then restore the pre-clear session title."""
     clean_title = sanitize_session_title(title)
-    if not clean_title:
-        return False
-    claim = claim_post_clear("claude", pane)
+    claim = claim or claim_post_clear("claude", pane)
     try:
+        if not clean_title:
+            return False
         if not _wait_post_clear_idle("claude", sid, mux, pane, owner_pid, owner_start, claim):
             return False
         rename_cmd = f"/rename {clean_title}"
@@ -2386,12 +2448,7 @@ def main(argv: list[str] | None = None) -> None:
                     on_stop(harness, sid, sdir, payload, transcript)
                 elif event == "PreInvocation":
                     if not agy_is_subagent(payload):
-                        cancel_post_clear_workers(
-                            harness,
-                            extract_user_request(
-                                str(payload.get("lastUserInput") or payload.get("last_user_input") or "")
-                            ),
-                        )
+                        cancel_post_clear_workers(harness, agy_prompt_text(payload, transcript))
                     on_agy_pre_invocation(sid, sdir, payload, transcript)
                 elif event == "SessionEnd":
                     on_session_end(harness, sdir, payload)
