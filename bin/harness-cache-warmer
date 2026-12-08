@@ -58,7 +58,6 @@ SENTINEL_TTL_SECONDS = 24 * 3600
 # accepted as a bottom edge: a user line that looks like one cannot end the box early.
 RULE_RE = re.compile(r"^─+\s*$")
 TITLED_RULE_RE = re.compile(r"^─+\s+\S.*?\s+─+\s*$")
-POST_CLEAR_WINDOW_S = 20.0
 PROMPT_PREFIX_RE = re.compile(r"^[>❯](?:[ \t]|$)")
 SPINNER_RE = re.compile(r"[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏⣟⣯⣷⣾⣽⣻⢿⡿]")
 WORKTREE_PATH_RE = re.compile(r"/\.gemini/antigravity[^/]*/worktrees/")
@@ -73,8 +72,10 @@ GENERIC_SESSION_TITLES = {
     "claude",
     "claude code",
 }
+# Only titles this plugin causes: agy auto-titles the post-clear recap prompt as
+# "Cache-Warmer Handoff Recap", and the prompts themselves start with "[cache-warmer]".
 POISONED_TITLE_RE = re.compile(
-    r"^(?:\[cache[- ]warmer\]|cache[- ]warmer\s+handoff\b|handoff\s+auto[- ]loaded\b)",
+    r"^(?:\[cache[- ]warmer\].*|cache[- ]warmer\s+handoff\s+recap)$",
     re.IGNORECASE,
 )
 PBTXT_TITLE_RE = re.compile(r'(?m)^[ \t]*title[ \t]*:[ \t]*"((?:[^"\\]|\\.)*)"')
@@ -1146,6 +1147,11 @@ def parse_input_box(screen: str) -> tuple[list[str] | None, bool]:
         return None, False
 
     top, bot = chosen
+    # A real screen has one input box. A prompt-prefixed region directly above this one
+    # means a line inside the box looks like a border, so the box cannot be read safely.
+    above_rules = [i for i in rule_indices if i < top]
+    if above_rules and top > above_rules[-1] + 1 and PROMPT_PREFIX_RE.match(raw_lines[above_rules[-1] + 1]):
+        return None, False
     box: list[str] = []
     for idx in range(top + 1, bot):
         s = raw_lines[idx]
@@ -1988,26 +1994,59 @@ def run_clear_handoff(
         unlink_quiet(timer_marker)
 
 
+def post_clear_claim_dir(harness: str) -> Path:
+    return data_dir(harness) / "_post_clear"
+
+
+def _pane_key(pane: str) -> str:
+    return re.sub(r"[^A-Za-z0-9_-]", "_", pane)
+
+
+def claim_post_clear(harness: str, pane: str) -> Path:
+    """Register this worker against its pane so the next session's prompt hook can cancel it.
+
+    `/clear` starts a new session id, so the old session's directory is out of the new
+    session's reach; the pane is the one identity both sessions share.
+    """
+    d = post_clear_claim_dir(harness)
+    d.mkdir(parents=True, exist_ok=True)
+    claim = d / f"{_pane_key(pane)}.{os.getpid()}"
+    claim.write_text("", encoding="utf-8")
+    return claim
+
+
+def cancel_post_clear_workers(harness: str, prompt: str) -> None:
+    """Cancel post-clear workers on this hook's pane, unless `prompt` is the text one is sending."""
+    term = detect_terminal()
+    d = post_clear_claim_dir(harness)
+    if not term or not d.is_dir():
+        return
+    for claim in d.glob(f"{_pane_key(term[1])}.*"):
+        if prompt and read_str_file(claim) == prompt:
+            continue
+        pid_str = claim.name.rsplit(".", 1)[1]
+        unlink_quiet(claim)
+        if pid_str.isdigit():
+            try:
+                os.kill(int(pid_str), signal.SIGTERM)
+            except OSError:
+                pass
+
+
 def _post_clear_guards_ok(
     harness: str,
     sid: str,
     owner_pid: int,
     owner_start: str,
-    deadline: float,
+    claim: Path,
     sentinel_path: Path | None = None,
 ) -> bool:
-    """Guards for the steps after `/clear`.
-
-    `/clear` starts a new session id, so the prompt hook (which cancels workers by session
-    directory) cannot reach this worker. A fixed window from `/clear` bounds how long it may
-    still type into the pane, so it never acts once the user is back and working.
-    """
     if not owner_start or process_started(owner_pid) != owner_start:
         proc_name = "claude" if harness == "claude" else "agy"
         log_line(harness, sid, f"skip: {proc_name} exited")
         return False
-    if time.monotonic() > deadline:
-        log_line(harness, sid, "skip: post-clear window passed")
+    if not claim.exists():
+        log_line(harness, sid, "skip: user prompt after clear")
         return False
     if sentinel_path is not None and not sentinel_path.exists():
         log_line(harness, sid, "skip: handoff already loaded")
@@ -2022,7 +2061,7 @@ def _wait_post_clear_idle(
     pane: str,
     owner_pid: int,
     owner_start: str,
-    deadline: float,
+    claim: Path,
     sentinel_path: Path | None = None,
     settle_wait: float | None = None,
 ) -> bool:
@@ -2031,7 +2070,7 @@ def _wait_post_clear_idle(
     settle_deadline = time.monotonic() + max(2.0, settle_seconds() * 5.0)
     cleared = False
     while time.monotonic() < settle_deadline:
-        if not _post_clear_guards_ok(harness, sid, owner_pid, owner_start, deadline, sentinel_path):
+        if not _post_clear_guards_ok(harness, sid, owner_pid, owner_start, claim, sentinel_path):
             return False
         screen = read_screen(mux, pane)
         if screen is not None:
@@ -2046,7 +2085,7 @@ def _wait_post_clear_idle(
         return False
 
     time.sleep(settle)
-    if not _post_clear_guards_ok(harness, sid, owner_pid, owner_start, deadline, sentinel_path):
+    if not _post_clear_guards_ok(harness, sid, owner_pid, owner_start, claim, sentinel_path):
         return False
     screen = read_screen(mux, pane)
     if screen is None:
@@ -2065,6 +2104,14 @@ def _wait_post_clear_idle(
     return True
 
 
+def _box_holds(mux: str, pane: str, text: str) -> bool:
+    screen = read_screen(mux, pane)
+    if screen is None:
+        return False
+    box, busy = parse_input_box(screen)
+    return box is not None and not busy and box_holds_exact(box, text)
+
+
 def _submit_post_clear_text(
     harness: str,
     sid: str,
@@ -2072,13 +2119,21 @@ def _submit_post_clear_text(
     pane: str,
     owner_pid: int,
     owner_start: str,
-    deadline: float,
+    claim: Path,
     text: str,
     abort_label: str,
     sentinel_path: Path | None = None,
 ) -> bool:
-    """Type, verify exact read-back, and submit `text` into an empty post-`/clear` box."""
-    if not _post_clear_guards_ok(harness, sid, owner_pid, owner_start, deadline, sentinel_path):
+    """Type, verify exact read-back, and submit `text` into an empty post-`/clear` box.
+
+    The claim file holds `text` while it is in flight, so the prompt hook can tell this
+    worker's own submission from a user's prompt.
+    """
+    if not _post_clear_guards_ok(harness, sid, owner_pid, owner_start, claim, sentinel_path):
+        return False
+    try:
+        claim.write_text(text, encoding="utf-8")
+    except OSError:
         return False
     if mux == "hc":
         return hc_submit(harness, sid, pane, text) == "ok"
@@ -2087,17 +2142,14 @@ def _submit_post_clear_text(
         log_line(harness, sid, "error: send failed")
         return False
 
-    if not _post_clear_guards_ok(harness, sid, owner_pid, owner_start, deadline, sentinel_path):
+    if not _post_clear_guards_ok(harness, sid, owner_pid, owner_start, claim, sentinel_path):
         return False
 
     matched = False
     for _ in range(10):
-        screen = read_screen(mux, pane)
-        if screen is not None:
-            box, busy = parse_input_box(screen)
-            if box is not None and not busy and box_holds_exact(box, text):
-                matched = True
-                break
+        if _box_holds(mux, pane, text):
+            matched = True
+            break
         time.sleep(0.2)
 
     if not matched:
@@ -2113,13 +2165,9 @@ def _submit_post_clear_text(
     # A slash-command autocomplete popup can consume the first Enter and leave the command
     # alone in the box; press once more, and report failure if that press fails.
     time.sleep(0.4)
-    if not _post_clear_guards_ok(harness, sid, owner_pid, owner_start, deadline, sentinel_path):
+    if not _post_clear_guards_ok(harness, sid, owner_pid, owner_start, claim, sentinel_path):
         return False
-    screen2 = read_screen(mux, pane)
-    if screen2 is None:
-        return True
-    box2, busy2 = parse_input_box(screen2)
-    if box2 is None or busy2 or not box_holds_exact(box2, text):
+    if not _box_holds(mux, pane, text):
         return True
     if not press_enter(mux, pane):
         log_line(harness, sid, "error: send failed")
@@ -2140,18 +2188,39 @@ def deliver_agy_recap_after_clear(
 
     The rename is best effort: if it cannot be submitted, the recap that loads the handoff still runs.
     """
-    deadline = time.monotonic() + POST_CLEAR_WINDOW_S
-    if not _wait_post_clear_idle("agy", sid, mux, pane, owner_pid, owner_start, deadline, sentinel_path):
+    claim = claim_post_clear("agy", pane)
+    try:
+        return _agy_recap_steps(sid, mux, pane, owner_pid, owner_start, sentinel_path, title, claim)
+    finally:
+        unlink_quiet(claim)
+
+
+def _agy_recap_steps(
+    sid: str,
+    mux: str,
+    pane: str,
+    owner_pid: int,
+    owner_start: str,
+    sentinel_path: Path,
+    title: str,
+    claim: Path,
+) -> bool:
+    if not _wait_post_clear_idle("agy", sid, mux, pane, owner_pid, owner_start, claim, sentinel_path):
         return False
 
     clean_title = sanitize_session_title(title)
     if clean_title:
         rename_cmd = f"/rename {clean_title}"
         if _submit_post_clear_text(
-            "agy", sid, mux, pane, owner_pid, owner_start, deadline, rename_cmd, "rename", sentinel_path
+            "agy", sid, mux, pane, owner_pid, owner_start, claim, rename_cmd, "rename", sentinel_path
         ):
             log_line("agy", sid, f"handoff: renamed ({clean_title})")
         else:
+            # Our own unsent /rename left in the box would read as a draft and block the recap:
+            # one more Enter submits it; if Enter cannot be pressed, no prompt can be sent.
+            if mux != "hc" and _box_holds(mux, pane, rename_cmd) and not press_enter(mux, pane):
+                log_line("agy", sid, "error: send failed")
+                return False
             log_line("agy", sid, "handoff: rename not sent, loading recap anyway")
         if not _wait_post_clear_idle(
             "agy",
@@ -2160,14 +2229,14 @@ def deliver_agy_recap_after_clear(
             pane,
             owner_pid,
             owner_start,
-            deadline,
+            claim,
             sentinel_path,
             settle_wait=min(0.5, settle_seconds()),
         ):
             return False
 
     if not _submit_post_clear_text(
-        "agy", sid, mux, pane, owner_pid, owner_start, deadline, HANDOFF_RECAP_PROMPT, "recap", sentinel_path
+        "agy", sid, mux, pane, owner_pid, owner_start, claim, HANDOFF_RECAP_PROMPT, "recap", sentinel_path
     ):
         return False
 
@@ -2187,16 +2256,19 @@ def deliver_claude_rename_after_clear(
     clean_title = sanitize_session_title(title)
     if not clean_title:
         return False
-    deadline = time.monotonic() + POST_CLEAR_WINDOW_S
-    if not _wait_post_clear_idle("claude", sid, mux, pane, owner_pid, owner_start, deadline):
-        return False
-    rename_cmd = f"/rename {clean_title}"
-    if not _submit_post_clear_text(
-        "claude", sid, mux, pane, owner_pid, owner_start, deadline, rename_cmd, "rename"
-    ):
-        return False
-    log_line("claude", sid, f"handoff: renamed ({clean_title})")
-    return True
+    claim = claim_post_clear("claude", pane)
+    try:
+        if not _wait_post_clear_idle("claude", sid, mux, pane, owner_pid, owner_start, claim):
+            return False
+        rename_cmd = f"/rename {clean_title}"
+        if not _submit_post_clear_text(
+            "claude", sid, mux, pane, owner_pid, owner_start, claim, rename_cmd, "rename"
+        ):
+            return False
+        log_line("claude", sid, f"handoff: renamed ({clean_title})")
+        return True
+    finally:
+        unlink_quiet(claim)
 
 
 def run_quiet(sdir_str: str, harness: str, surface: str, since_iso: str) -> None:
@@ -2298,6 +2370,7 @@ def main(argv: list[str] | None = None) -> None:
             if event == "Stop":
                 on_stop(harness, sid, sdir, payload, transcript)
             elif event == "UserPromptSubmit":
+                cancel_post_clear_workers(harness, str(payload.get("prompt") or ""))
                 on_claude_prompt(sid, sdir, payload)
             elif event == "SessionEnd":
                 on_session_end(harness, sdir, payload)
@@ -2312,6 +2385,13 @@ def main(argv: list[str] | None = None) -> None:
                 if event == "Stop":
                     on_stop(harness, sid, sdir, payload, transcript)
                 elif event == "PreInvocation":
+                    if not agy_is_subagent(payload):
+                        cancel_post_clear_workers(
+                            harness,
+                            extract_user_request(
+                                str(payload.get("lastUserInput") or payload.get("last_user_input") or "")
+                            ),
+                        )
                     on_agy_pre_invocation(sid, sdir, payload, transcript)
                 elif event == "SessionEnd":
                     on_session_end(harness, sdir, payload)
