@@ -35,9 +35,11 @@ import os
 import re
 import shutil
 import signal
+import sqlite3
 import subprocess
 import sys
 import time
+import urllib.parse
 import uuid
 from pathlib import Path
 from typing import Any
@@ -51,10 +53,32 @@ HANDOFF_RECAP_PROMPT = (
 LOG_MAX_BYTES = 1_000_000
 SENTINEL_TTL_SECONDS = 24 * 3600
 
+# A box's bottom edge is always a plain rule. Only its top edge can carry Claude Code's
+# session title (`──── Session Title ─`, shown after `/rename`), so a titled line is never
+# accepted as a bottom edge: a user line that looks like one cannot end the box early.
 RULE_RE = re.compile(r"^─+\s*$")
+TITLED_RULE_RE = re.compile(r"^─+\s+\S.*?\s+─+\s*$")
 PROMPT_PREFIX_RE = re.compile(r"^[>❯](?:[ \t]|$)")
 SPINNER_RE = re.compile(r"[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏⣟⣯⣷⣾⣽⣻⢿⡿]")
 WORKTREE_PATH_RE = re.compile(r"/\.gemini/antigravity[^/]*/worktrees/")
+GENERIC_SESSION_TITLES = {
+    "",
+    "new conversation",
+    "new chat",
+    "new session",
+    "untitled",
+    "antigravity",
+    "agy",
+    "claude",
+    "claude code",
+}
+# The one title this plugin causes: agy auto-titles the post-clear recap prompt as
+# "Cache-Warmer Handoff Recap" (the only shape found in agy's conversation_summaries).
+POISONED_TITLE_RE = re.compile(
+    r"^cache[- ]warmer\s+handoff\s+recap$",
+    re.IGNORECASE,
+)
+PBTXT_TITLE_RE = re.compile(r'(?m)^[ \t]*title[ \t]*:[ \t]*"((?:[^"\\]|\\.)*)"')
 
 HARNESS_DEFAULTS: dict[str, dict[str, Any]] = {
     "claude": {
@@ -598,6 +622,212 @@ def context_tokens(harness: str, transcript_path: str) -> int:
     return claude_context_tokens(transcript_path)
 
 
+# ---- Session title preservation helpers ----
+
+def _unescape_pbtxt_string(raw: str) -> str:
+    """Decode a protobuf text-format double-quoted string literal body."""
+    out = bytearray()
+    i = 0
+    n = len(raw)
+    simple = {
+        "a": 0x07,
+        "b": 0x08,
+        "f": 0x0C,
+        "n": 0x0A,
+        "r": 0x0D,
+        "t": 0x09,
+        "v": 0x0B,
+        "\\": 0x5C,
+        "'": 0x27,
+        '"': 0x22,
+        "?": 0x3F,
+    }
+    while i < n:
+        ch = raw[i]
+        if ch != "\\" or i + 1 >= n:
+            out.extend(ch.encode("utf-8"))
+            i += 1
+            continue
+        nxt = raw[i + 1]
+        if nxt in simple:
+            out.append(simple[nxt])
+            i += 2
+        elif nxt in "01234567":
+            j = i + 1
+            while j < n and j < i + 4 and raw[j] in "01234567":
+                j += 1
+            out.append(int(raw[i + 1 : j], 8) & 0xFF)
+            i = j
+        elif nxt in ("x", "X") and i + 2 < n:
+            j = i + 2
+            while j < n and j < i + 4 and raw[j] in "0123456789abcdefABCDEF":
+                j += 1
+            if j > i + 2:
+                out.append(int(raw[i + 2 : j], 16) & 0xFF)
+                i = j
+            else:
+                out.extend(ch.encode("utf-8"))
+                i += 1
+        elif nxt == "u" and i + 6 <= n:
+            try:
+                out.extend(chr(int(raw[i + 2 : i + 6], 16)).encode("utf-8"))
+                i += 6
+            except ValueError:
+                out.extend(ch.encode("utf-8"))
+                i += 1
+        elif nxt == "U" and i + 10 <= n:
+            try:
+                out.extend(chr(int(raw[i + 2 : i + 10], 16)).encode("utf-8"))
+                i += 10
+            except ValueError:
+                out.extend(ch.encode("utf-8"))
+                i += 1
+        else:
+            out.extend(nxt.encode("utf-8"))
+            i += 2
+    return out.decode("utf-8", errors="replace")
+
+
+def sanitize_session_title(raw: str) -> str:
+    """Normalize a session title into a safe single-line argument for `/rename`, keeping its full length."""
+    if not isinstance(raw, str):
+        return ""
+    return re.sub(r"[\x00-\x1f\x7f]+", " ", raw).strip()
+
+
+def is_usable_session_title(raw: str) -> bool:
+    cleaned = sanitize_session_title(raw)
+    if not cleaned:
+        return False
+    if cleaned.lower() in GENERIC_SESSION_TITLES:
+        return False
+    if POISONED_TITLE_RE.match(cleaned):
+        return False
+    return True
+
+
+def _agy_app_data_dirs(transcript_path: str) -> list[Path]:
+    """Candidate Antigravity app-data directories (parent of `brain/`)."""
+    dirs: list[Path] = []
+    seen: set[str] = set()
+
+    def _add(p: Path) -> None:
+        key = str(p)
+        if key not in seen and p.is_dir():
+            seen.add(key)
+            dirs.append(p)
+
+    if isinstance(transcript_path, str) and "/brain/" in transcript_path:
+        prefix, _, _ = transcript_path.partition("/brain/")
+        if prefix:
+            _add(Path(prefix))
+
+    env_dir = os.environ.get("ANTIGRAVITY_APP_DATA_DIR", "").strip()
+    if env_dir:
+        _add(Path(os.path.expanduser(env_dir)))
+
+    home = Path.home()
+    for app_dir in ("antigravity-cli", "antigravity", "antigravity-ide"):
+        _add(home / ".gemini" / app_dir)
+    return dirs
+
+
+def agy_session_title(sid: str, transcript_path: str) -> str:
+    """Read an agy conversation's title from annotations/<sid>.pbtxt or conversation_summaries.db."""
+    if not sid:
+        return ""
+    for app_dir in _agy_app_data_dirs(transcript_path):
+        pbtxt = app_dir / "annotations" / f"{sid}.pbtxt"
+        if pbtxt.is_file():
+            try:
+                text = pbtxt.read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                text = ""
+            m = PBTXT_TITLE_RE.search(text)
+            if m:
+                title = _unescape_pbtxt_string(m.group(1)).strip()
+                if title:
+                    return title
+
+        db_path = app_dir / "conversation_summaries.db"
+        if db_path.is_file():
+            try:
+                uri = f"file:{urllib.parse.quote(db_path.as_posix(), safe='/')}?mode=ro"
+                con = sqlite3.connect(uri, uri=True, timeout=1.0)
+                try:
+                    row = con.execute(
+                        "SELECT title FROM conversation_summaries WHERE conversation_id = ? LIMIT 1",
+                        (sid,),
+                    ).fetchone()
+                finally:
+                    con.close()
+                if row and isinstance(row[0], str) and row[0].strip():
+                    return row[0].strip()
+            except Exception:
+                pass
+    return ""
+
+
+def claude_session_title(transcript_path: str) -> str:
+    """Read a Claude Code session's title from its JSONL transcript.
+
+    Explicit `/rename` (`custom-title`) takes precedence over auto-generated `ai-title`.
+    """
+    if not transcript_path or not os.path.isfile(transcript_path):
+        return ""
+    custom_title = ""
+    ai_title = ""
+    try:
+        with open(transcript_path, encoding="utf-8", errors="replace") as f:
+            for line in f:
+                if '"custom-title"' not in line and '"ai-title"' not in line:
+                    continue
+                try:
+                    obj = json.loads(line)
+                except Exception:
+                    continue
+                if not isinstance(obj, dict):
+                    continue
+                t = obj.get("type")
+                if t == "custom-title":
+                    val = obj.get("customTitle")
+                    if isinstance(val, str):
+                        custom_title = val.strip()
+                elif t == "ai-title":
+                    val = obj.get("aiTitle")
+                    if isinstance(val, str):
+                        ai_title = val.strip()
+    except OSError:
+        return ""
+    return custom_title or ai_title
+
+
+def handoff_file_topic(handoff_path: str) -> str:
+    """Extract the topic from a handoff markdown file's first H1 (`# Handoff — <topic>`)."""
+    if not handoff_path or not os.path.isfile(handoff_path):
+        return ""
+    try:
+        with open(handoff_path, encoding="utf-8", errors="replace") as f:
+            for line in f:
+                stripped = line.strip()
+                if stripped.startswith("# "):
+                    return re.sub(r"(?i)^handoff\s*[-—:]\s*", "", stripped[2:].strip()).strip()
+    except OSError:
+        return ""
+    return ""
+
+
+def resolve_preserved_title(harness: str, sid: str, transcript_path: str, handoff_path: str) -> str:
+    """Pick the title to restore after `/clear`: pre-clear session title, else handoff topic."""
+    raw = agy_session_title(sid, transcript_path) if harness == "agy" else claude_session_title(transcript_path)
+    if is_usable_session_title(raw):
+        return sanitize_session_title(raw)
+    topic = handoff_file_topic(handoff_path)
+    if is_usable_session_title(topic):
+        return sanitize_session_title(topic)
+    return ""
+
+
 # ---- Handoff sentinel verification ----
 
 def encode_cwd(path: str) -> str:
@@ -890,31 +1120,57 @@ def hc_submit(harness: str, sid: str, pane: str, text: str) -> str:
 
 # ---- Screen / input box parsing ----
 
+# agy's background-task bar, e.g. "  ● [15:47:02] bun proxy.js running".
+BG_BAR_RE = re.compile(r"^  ● \[\d{2}:\d{2}:\d{2}\] \S")
+
+
 def parse_input_box(screen: str) -> tuple[list[str] | None, bool]:
     """Extract input box lines and whether the lines right above show a spinner.
 
-    Walks horizontal-rule pairs from bottom to top and picks the pair whose first
-    line starts with `>` (agy) or `❯` (Claude Code). Returns (None, False) when no
-    input box is visible (e.g. a modal permission dialog).
+    Picks the lowest horizontal-rule pair whose first line starts with `>` (agy) or `❯`
+    (Claude Code). Returns (None, False) when no input box is visible (e.g. a modal
+    permission dialog) or when the screen cannot be read as exactly one box.
     """
     raw_lines = screen.replace("\u00a0", " ").splitlines()
-    rule_indices = [i for i, ln in enumerate(raw_lines) if RULE_RE.match(ln)]
+    rule_indices = [
+        i for i, ln in enumerate(raw_lines) if RULE_RE.match(ln) or TITLED_RULE_RE.match(ln)
+    ]
     if len(rule_indices) < 2:
         return None, False
 
-    chosen: tuple[int, int] | None = None
-    for k in range(len(rule_indices) - 2, -1, -1):
-        top, bot = rule_indices[k], rule_indices[k + 1]
-        if bot <= top + 1:
-            continue
-        if PROMPT_PREFIX_RE.match(raw_lines[top + 1]):
-            chosen = (top, bot)
-            break
-
-    if chosen is None:
+    # The candidate is the lowest rule pair whose first line is a prompt (agy can draw a
+    # background-task bar between rules below the box). It is validated once: a failed check
+    # returns None rather than walking further up, where a line inside the box that imitates
+    # a border could yield a smaller box.
+    pairs = [
+        (rule_indices[k], rule_indices[k + 1])
+        for k in range(len(rule_indices) - 2, -1, -1)
+        if rule_indices[k + 1] > rule_indices[k] + 1
+        and PROMPT_PREFIX_RE.match(raw_lines[rule_indices[k] + 1])
+    ]
+    if not pairs:
+        return None, False
+    top, bot = pairs[0]
+    if not RULE_RE.match(raw_lines[bot]):
+        return None, False
+    # A real bottom edge is a plain rule at the pane's full width (the widest plain rule on
+    # screen). A plain top edge matches it; a titled top edge cannot be measured in columns
+    # without knowing how the terminal draws its title, so only the bottom is checked.
+    full = max(len(raw_lines[i].rstrip()) for i in rule_indices if RULE_RE.match(raw_lines[i]))
+    if len(raw_lines[bot].rstrip()) != full:
+        return None, False
+    if RULE_RE.match(raw_lines[top]) and len(raw_lines[top].rstrip()) != full:
+        return None, False
+    # Below the box, only agy's background-task bar may sit between rules. Anything else
+    # there could be the rest of a draft cut off by a rule-shaped line.
+    below = raw_lines[bot + 1 : rule_indices[-1]]
+    if any(ln.strip() and not BG_BAR_RE.match(ln) and not RULE_RE.match(ln) for ln in below):
+        return None, False
+    # A second prompt line directly under a rule above means a second box-shaped region,
+    # so the text in the box cannot be read safely.
+    if any(PROMPT_PREFIX_RE.match(raw_lines[i + 1]) for i in rule_indices[:-2] if i + 1 < top):
         return None, False
 
-    top, bot = chosen
     box: list[str] = []
     for idx in range(top + 1, bot):
         s = raw_lines[idx]
@@ -935,7 +1191,11 @@ def input_text_from_box(box: list[str]) -> str:
 
 
 def box_holds_exact(box: list[str], want: str) -> bool:
-    """True iff box holds exactly `want`, laid out by terminal wrapping only."""
+    """True iff box holds exactly `want`, laid out by terminal wrapping only.
+
+    `want` is normalized like the screen (non-breaking spaces read as spaces).
+    """
+    want = want.replace("\u00a0", " ")
     pos = 0
     for i, s in enumerate(box):
         if len(s) == 0:
@@ -1065,6 +1325,12 @@ def kill_timers(sdir: Path) -> None:
         raise gen_err
 
 
+def write_atomic(path: Path, text: str) -> None:
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    tmp.write_text(text, encoding="utf-8")
+    os.replace(tmp, path)
+
+
 def read_int_file(path: Path, default: int = 0) -> int:
     try:
         return int(path.read_text(encoding="utf-8").strip())
@@ -1155,6 +1421,18 @@ def on_stop(harness: str, sid: str, sdir: Path, payload: dict, transcript: str) 
             kill_timers(sdir)
             tpid = spawn_detached(
                 ["clear-handoff", str(sdir), harness, transcript, cwd, mux, pane, str(owner_pid), owner_start]
+            )
+            try:
+                (sdir / f"timer.{tpid}").touch()
+            except OSError:
+                pass
+            return
+
+        # The new session's recap turn ended: restore the pre-clear title in this session.
+        if harness == "agy" and (sdir / "rename_pending").exists():
+            kill_timers(sdir)
+            tpid = spawn_detached(
+                ["rename", str(sdir), harness, transcript, cwd, mux, pane, str(owner_pid), owner_start]
             )
             try:
                 (sdir / f"timer.{tpid}").touch()
@@ -1283,6 +1561,7 @@ def on_agy_pre_invocation(sid: str, sdir: Path, payload: dict, transcript: str) 
             if step_idx > last_seen:
                 (sdir / "last_user_step").write_text(str(step_idx), encoding="utf-8")
             (sdir / "pings").write_text(str(cfg["pings"] + 1), encoding="utf-8")
+            take_recap_title(sdir)
             return
 
         # Real user turn: cancel pending timer and any in-flight idle handoff auto-clear.
@@ -1291,6 +1570,7 @@ def on_agy_pre_invocation(sid: str, sdir: Path, payload: dict, transcript: str) 
         unlink_quiet(sdir / "pending_pings")
         unlink_quiet(sdir / "sent_at")
         unlink_quiet(sdir / "handoff_pending")
+        unlink_quiet(sdir / "rename_pending")
 
         if new_prompt in ("/compact", "/clear"):
             unlink_quiet(sdir / "pending")
@@ -1382,8 +1662,14 @@ def deliver_text(
     next_pings: int | None,
     handoff_meta: str | None = None,
     my_gen: str | None = None,
+    must_confirm: bool = False,
 ) -> tuple[bool, str]:
     """Type `text`, verify read-back (or single-call hc send), press Enter, and commit state.
+
+    `must_confirm` is for slash commands no hook acknowledges (agy `/rename`): a screen that
+    stays unreadable after the first Enter then counts as unsent. Commands a hook consumes
+    (`/clear`, `/compact`) keep the earlier behavior, so an unreadable screen never skips
+    the step that follows them.
 
     All shared state transitions run under session_lock(sdir) gated on `sdir.is_dir()` and
     `read_gen(sdir) == my_gen`, so a superseded worker can never delete a replacement
@@ -1487,7 +1773,7 @@ def deliver_text(
             unlink_quiet(sdir / "pending_pings")
         unlink_quiet(sdir / f"timer.{os.getpid()}")
 
-    if not press_enter(mux, pane):
+    def _rollback_unsent() -> None:
         with session_lock(sdir):
             if sdir.is_dir() and read_gen(sdir) == my_gen and (sdir / "pending").exists():
                 if next_pings is not None:
@@ -1497,6 +1783,9 @@ def deliver_text(
                 unlink_quiet(sdir / "sent_at")
                 if handoff_meta is not None:
                     unlink_quiet(sdir / "handoff_pending")
+
+    if not press_enter(mux, pane):
+        _rollback_unsent()
         log_line(harness, sid, "error: send failed")
         return False, now_iso
 
@@ -1507,14 +1796,25 @@ def deliver_text(
         with session_lock(sdir):
             still_pending = sdir.is_dir() and read_gen(sdir) == my_gen and (sdir / "pending").exists()
         if still_pending:
-            screen2 = read_screen(mux, pane)
+            screen2 = None
+            for _ in range(5):
+                screen2 = read_screen(mux, pane)
+                if screen2 is not None:
+                    break
+                time.sleep(0.2)
+            if screen2 is None and must_confirm:
+                _rollback_unsent()
+                log_line(harness, sid, "error: cannot confirm send")
+                return False, now_iso
             if screen2 is not None:
                 box2, busy2 = parse_input_box(screen2)
                 if box2 is not None and not busy2 and box_holds_exact(box2, text):
                     with session_lock(sdir):
                         still_pending = sdir.is_dir() and read_gen(sdir) == my_gen and (sdir / "pending").exists()
-                    if still_pending:
-                        press_enter(mux, pane)
+                    if still_pending and not press_enter(mux, pane):
+                        _rollback_unsent()
+                        log_line(harness, sid, "error: send failed")
+                        return False, now_iso
 
     return True, now_iso
 
@@ -1708,12 +2008,14 @@ def run_clear_handoff(
             log_line(harness, sid, "skip: handoff sentinel gone")
             return
         sentinel_path, handoff_path = found
+        preserved_title = resolve_preserved_title(harness, sid, transcript, handoff_path)
 
         with session_lock(sdir):
             if not sdir.is_dir() or not still_current(sdir) or read_gen(sdir) != my_gen:
                 return
             unlink_quiet(pending_marker)
 
+        sidecar = write_title_sidecar(sentinel_path, handoff_path, preserved_title if harness == "claude" else "")
         sent, now_iso = deliver_text(
             harness,
             sid,
@@ -1729,13 +2031,16 @@ def run_clear_handoff(
             my_gen=my_gen,
         )
         if not sent:
+            if sidecar is not None:
+                unlink_quiet(sidecar)
             return
         log_line(harness, sid, f"handoff: cleared ({handoff_path})")
         if harness == "agy":
             # agy's SessionStart only runs on the first user message in the new session,
-            # not on /clear itself. Send a read-only recap prompt so the handoff loads
-            # immediately and shows a 1-line recap while staying idle.
-            deliver_agy_recap_after_clear(sid, mux, pane, owner_pid, owner_start, sentinel_path)
+            # not on /clear itself: send a read-only recap prompt so the handoff loads and waits.
+            deliver_agy_recap_after_clear(
+                sid, mux, pane, owner_pid, owner_start, sentinel_path, title=preserved_title
+            )
             return
         if mux == "cmux":
             with session_lock(sdir):
@@ -1746,7 +2051,29 @@ def run_clear_handoff(
         unlink_quiet(timer_marker)
 
 
-def deliver_agy_recap_after_clear(
+RECAP_TITLE_TTL_S = 3600
+
+
+def recap_title_path(pane: str) -> Path:
+    return data_dir("agy") / "_recap_title" / re.sub(r"[^A-Za-z0-9_-]", "_", pane)
+
+
+def stash_recap_title(pane: str, owner_start: str, title: str) -> Path | None:
+    """Leave the pre-clear title for the new session's recap PreInvocation to pick up."""
+    path = recap_title_path(pane)
+    if not title:
+        unlink_quiet(path)
+        return None
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        write_atomic(path, json.dumps({"owner_start": owner_start, "title": title, "at": time.time()}))
+    except OSError:
+        unlink_quiet(path)
+        return None
+    return path
+
+
+def send_agy_recap(
     sid: str,
     mux: str,
     pane: str,
@@ -1838,6 +2165,126 @@ def deliver_agy_recap_after_clear(
     return True
 
 
+def deliver_agy_recap_after_clear(
+    sid: str,
+    mux: str,
+    pane: str,
+    owner_pid: int,
+    owner_start: str,
+    sentinel_path: Path,
+    title: str = "",
+) -> bool:
+    """Send the recap that loads the handoff; the new session renames itself once the recap ends."""
+    stash = stash_recap_title(pane, owner_start, title)
+    sent = send_agy_recap(sid, mux, pane, owner_pid, owner_start, sentinel_path)
+    if not sent and stash is not None:
+        unlink_quiet(stash)
+    return sent
+
+
+def take_recap_title(sdir: Path) -> None:
+    """Move a stashed pre-clear title to rename_pending when it belongs to this agy process.
+
+    Called only for the exact recap prompt; the stash is removed whatever the outcome.
+    """
+    term = detect_terminal()
+    if not term:
+        return
+    path = recap_title_path(term[1])
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except Exception:
+        unlink_quiet(path)
+        return
+    unlink_quiet(path)
+    owner_start = process_started(find_owner_pid("agy"))
+    if not isinstance(data, dict):
+        return
+    title = str(data.get("title") or "")
+    try:
+        fresh = 0 <= time.time() - float(data.get("at") or 0) <= RECAP_TITLE_TTL_S
+    except (TypeError, ValueError):
+        fresh = False
+    if title and fresh and owner_start and data.get("owner_start") == owner_start:
+        (sdir / "rename_pending").write_text(title, encoding="utf-8")
+
+
+def glob_escape(name: str) -> str:
+    return re.sub(r"([*?\[])", r"[\1]", name)
+
+
+def write_title_sidecar(sentinel_path: Path, handoff_path: str, title: str) -> Path | None:
+    """Pair the pre-clear title with this exact sentinel for the SessionStart hook (Claude Code).
+
+    The name carries the sentinel's mtime, so a sentinel re-armed at the same path never
+    picks up this title. Earlier sidecars for the path are removed first. A write failure
+    only loses the title; it never stops the handoff.
+    """
+    for old in sentinel_path.parent.glob(f"{glob_escape(sentinel_path.name)}.*.title"):
+        unlink_quiet(old)
+    if not title:
+        return None
+    try:
+        sidecar = Path(f"{sentinel_path}.{sentinel_path.stat().st_mtime_ns}.title")
+        write_atomic(sidecar, json.dumps({"handoff": handoff_path, "title": title}))
+    except OSError:
+        return None
+    return sidecar
+
+
+def run_rename(
+    sdir_str: str,
+    harness: str,
+    transcript: str,
+    cwd: str,
+    mux: str,
+    pane: str,
+    owner_pid_str: str,
+    owner_start: str,
+) -> None:
+    """Type `/rename <title>` in this session once its recap turn has ended (agy).
+
+    A real prompt in the same session cancels it through kill_timers, like any timer.
+    """
+    sdir = Path(sdir_str)
+    sid = sdir.name
+    owner_pid = int(owner_pid_str) if owner_pid_str.isdigit() else 0
+    timer_marker = sdir / f"timer.{os.getpid()}"
+    marker = sdir / "rename_pending"
+    my_gen = ""
+    try:
+        time.sleep(flush_seconds())
+        with session_lock(sdir):
+            my_gen = read_gen(sdir)
+            if not sdir.is_dir() or not still_current(sdir) or not my_gen:
+                return
+            title = read_str_file(marker)
+        if not title or load_config(harness, sid)["disabled"]:
+            return
+        armed_at = max(time.time(), last_activity_epoch(harness, transcript))
+        if not session_idle(harness, sid, sdir, transcript, armed_at, owner_pid, owner_start):
+            return
+        if not confirm_input_idle(harness, sid, mux, pane):
+            return
+        if load_config(harness, sid)["disabled"]:
+            return
+        sent, _ = deliver_text(
+            harness, sid, sdir, transcript, mux, pane, armed_at, owner_pid, owner_start,
+            f"/rename {title}", None, my_gen=my_gen, must_confirm=True,
+        )
+        if sent:
+            log_line(harness, sid, f"handoff: renamed ({title})")
+    finally:
+        unlink_quiet(timer_marker)
+        with session_lock(sdir):
+            if my_gen and sdir.is_dir() and read_gen(sdir) == my_gen:
+                # /rename is local to agy: no hook consumes pending, so clear it here.
+                unlink_quiet(marker)
+                if read_str_file(sdir / "pending").startswith("/rename "):
+                    unlink_quiet(sdir / "pending")
+                    unlink_quiet(sdir / "sent_at")
+
+
 def run_quiet(sdir_str: str, harness: str, surface: str, since_iso: str) -> None:
     sid = Path(sdir_str).name
     ids: list[str] = []
@@ -1900,6 +2347,9 @@ def main(argv: list[str] | None = None) -> None:
         return
     if event == "clear-handoff" and len(args) >= 9:
         run_clear_handoff(*args[1:9])
+        return
+    if event == "rename" and len(args) >= 9:
+        run_rename(*args[1:9])
         return
     if event == "quiet" and len(args) >= 5:
         run_quiet(*args[1:5])

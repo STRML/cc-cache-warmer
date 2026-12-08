@@ -92,9 +92,18 @@ def live_sentinels() -> list[tuple[float, str, str]]:
     """Return every unexpired sentinel; remove expired ones on the way."""
     pdir = pending_dir()
     try:
-        names = [n for n in os.listdir(pdir) if n.endswith(".path")]
+        all_names = os.listdir(pdir)
     except OSError:
         return []
+    names = [n for n in all_names if n.endswith(".path")]
+    for name in all_names:
+        if name.endswith(".title"):
+            path = os.path.join(pdir, name)
+            try:
+                if time.time() - os.path.getmtime(path) > TTL_SECONDS:
+                    os.remove(path)
+            except OSError:
+                pass
     live: list[tuple[float, str, str]] = []
     now = time.time()
     for name in names:
@@ -147,8 +156,11 @@ def find_sentinel(cwd: str) -> str | None:
     return max(picks)[1] if picks else None
 
 
-def claim_sentinel(sentinel: str) -> tuple[str, float] | None:
-    """Atomically claim and delete the sentinel so concurrent hooks never double-load."""
+def claim_sentinel(sentinel: str) -> tuple[str, float, int] | None:
+    """Atomically claim and delete the sentinel so concurrent hooks never double-load.
+
+    Also returns the claimed sentinel's mtime in ns, which names its title sidecar.
+    """
     claimed = f"{sentinel}.claiming.{os.getpid()}"
     try:
         os.rename(sentinel, claimed)
@@ -156,6 +168,10 @@ def claim_sentinel(sentinel: str) -> tuple[str, float] | None:
         return None
     try:
         handoff_path, armed_at = read_sentinel(claimed)
+        try:
+            mtime_ns = os.stat(claimed).st_mtime_ns
+        except OSError:
+            mtime_ns = 0
     finally:
         try:
             os.remove(claimed)
@@ -163,7 +179,33 @@ def claim_sentinel(sentinel: str) -> tuple[str, float] | None:
             pass
     if not handoff_path:
         return None
-    return handoff_path, armed_at
+    return handoff_path, armed_at, mtime_ns
+
+
+def claim_title(sentinel: str, mtime_ns: int, handoff_path: str) -> str:
+    """Claim the warmer's title sidecar for this exact sentinel; return its title for this handoff."""
+    if not mtime_ns:
+        return ""
+    sidecar = f"{sentinel}.{mtime_ns}.title"
+    claimed = f"{sidecar}.claiming.{os.getpid()}"
+    try:
+        os.rename(sidecar, claimed)
+    except OSError:
+        return ""
+    try:
+        with open(claimed, encoding="utf-8") as f:
+            data = json.load(f)
+    except Exception:
+        data = {}
+    finally:
+        try:
+            os.remove(claimed)
+        except OSError:
+            pass
+    if not isinstance(data, dict) or data.get("handoff") != handoff_path:
+        return ""
+    title = data.get("title")
+    return title.strip() if isinstance(title, str) else ""
 
 
 def _agy_brain_root_for(data: dict) -> str | None:
@@ -280,7 +322,8 @@ def main(argv: list[str] | None = None) -> None:
     claimed = claim_sentinel(sentinel)
     if not claimed:
         empty_exit(harness)
-    handoff_path, armed_at = claimed
+    handoff_path, armed_at, mtime_ns = claimed
+    session_title = claim_title(sentinel, mtime_ns, handoff_path)
 
     if not os.path.isfile(handoff_path):
         empty_exit(harness)
@@ -353,17 +396,11 @@ def main(argv: list[str] | None = None) -> None:
         )
 
     if harness == "claude":
-        print(
-            json.dumps(
-                {
-                    "systemMessage": banner,
-                    "hookSpecificOutput": {
-                        "hookEventName": "SessionStart",
-                        "additionalContext": context,
-                    },
-                }
-            )
-        )
+        hook_output = {"hookEventName": "SessionStart", "additionalContext": context}
+        if session_title:
+            # Restores the pre-clear title (Claude Code applies sessionTitle on source "clear").
+            hook_output["sessionTitle"] = session_title
+        print(json.dumps({"systemMessage": banner, "hookSpecificOutput": hook_output}))
     else:
         # Omit `metadata` (e.g. user_markdown): agy's hookcaller ScrubInternalFields
         # panics ("type mismatch: cannot convert string to message") on map<string, string>
