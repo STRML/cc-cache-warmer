@@ -4,6 +4,8 @@ import json
 import os
 import signal
 import sqlite3
+import subprocess
+import sys
 import tempfile
 import time
 import unittest
@@ -14,6 +16,7 @@ BIN_PATH = Path(__file__).resolve().parent.parent / "bin" / "harness-cache-warme
 _loader = importlib.machinery.SourceFileLoader("harness_cache_warmer", str(BIN_PATH))
 _spec = importlib.util.spec_from_loader("harness_cache_warmer", _loader)
 hcw = importlib.util.module_from_spec(_spec)
+ROOT = Path(__file__).resolve().parent.parent
 _loader.exec_module(hcw)
 
 
@@ -472,6 +475,100 @@ class SessionTitlePreservationTest(unittest.TestCase):
         os.environ.update(self.old_env)
         self.tmp.cleanup()
 
+    def test_title_sidecar_is_always_written_or_removed(self):
+        sentinel = self.td / "proj.path"
+        sidecar = self.td / "proj.path.title"
+        hcw.write_title_sidecar(sentinel, "/h/a.md", "Raw Parts Pricing")
+        self.assertEqual(json.loads(sidecar.read_text()), {"handoff": "/h/a.md", "title": "Raw Parts Pricing"})
+        hcw.write_title_sidecar(sentinel, "/h/b.md", "")
+        self.assertFalse(sidecar.exists())
+
+    def _run_loader(self, cwd: Path, sidecar: dict | None) -> dict:
+        pdir = self.td / ".claude" / "tmp" / "pending-handoffs"
+        pdir.mkdir(parents=True, exist_ok=True)
+        handoff = cwd / "handoff.md"
+        handoff.write_text("# Handoff - pricing\n\n**Resume this work.**\n", encoding="utf-8")
+        enc = hcw.encode_cwd(os.path.realpath(cwd))
+        (pdir / f"{enc}.path").write_text(str(handoff), encoding="utf-8")
+        if sidecar is not None:
+            (pdir / f"{enc}.path.title").write_text(json.dumps(sidecar), encoding="utf-8")
+        out = subprocess.run(
+            [sys.executable, "-I", str(ROOT / "hooks" / "handoff-load.py"), "--harness", "claude"],
+            input=json.dumps({"session_id": "S2", "cwd": str(cwd), "source": "clear"}),
+            capture_output=True,
+            text=True,
+            env={**os.environ, "HOME": str(self.td)},
+            check=True,
+        )
+        self.assertFalse((pdir / f"{enc}.path.title").exists())
+        return json.loads(out.stdout)["hookSpecificOutput"]
+
+    def test_session_start_sets_title_only_for_its_own_handoff(self):
+        cwd = self.td / "proj"
+        cwd.mkdir()
+        handoff = str(cwd / "handoff.md")
+        out = self._run_loader(cwd, {"handoff": handoff, "title": "Raw Parts Pricing"})
+        self.assertEqual(out["sessionTitle"], "Raw Parts Pricing")
+        self.assertIn("HANDOFF", out["additionalContext"])
+        stale = self._run_loader(cwd, {"handoff": "/elsewhere/old.md", "title": "Old Title"})
+        self.assertNotIn("sessionTitle", stale)
+        none = self._run_loader(cwd, None)
+        self.assertNotIn("sessionTitle", none)
+
+    def test_recap_title_moves_to_rename_pending_only_for_the_same_agy(self):
+        os.environ["CMUX_SURFACE_ID"] = "SURF-9"
+        os.environ.pop("TERM_PROGRAM", None)
+        os.environ.pop("HC_TERMINAL_ID", None)
+        sdir = self.td / "data" / "A2"
+        sdir.mkdir(parents=True)
+        with mock.patch.object(hcw, "find_owner_pid", return_value=123), mock.patch.object(
+            hcw, "process_started", return_value="start-1"
+        ):
+            hcw.stash_recap_title("SURF-9", "start-0", "Old Process Title")
+            hcw.take_recap_title(sdir)
+            self.assertFalse((sdir / "rename_pending").exists())
+            self.assertFalse(hcw.recap_title_path("SURF-9").exists())
+            hcw.stash_recap_title("SURF-9", "start-1", "Raw Parts Pricing")
+            hcw.take_recap_title(sdir)
+        self.assertEqual((sdir / "rename_pending").read_text(), "Raw Parts Pricing")
+        self.assertFalse(hcw.recap_title_path("SURF-9").exists())
+
+    def test_unsent_recap_removes_its_title_stash(self):
+        sentinel = self.td / "pending.path"
+        with mock.patch.object(hcw, "send_agy_recap", return_value=False):
+            self.assertFalse(
+                hcw.deliver_agy_recap_after_clear("A1", "cmux", "S1", 1, "start", sentinel, title="T")
+            )
+        self.assertFalse(hcw.recap_title_path("S1").exists())
+        with mock.patch.object(hcw, "send_agy_recap", return_value=True):
+            hcw.deliver_agy_recap_after_clear("A1", "cmux", "S1", 1, "start", sentinel, title="T")
+        self.assertTrue(hcw.recap_title_path("S1").exists())
+
+    def test_rename_worker_clears_pending_that_no_hook_consumes(self):
+        os.environ["HARNESS_CACHE_WARMER_FLUSH"] = "0"
+        sdir = self.td / "data" / "A2"
+        sdir.mkdir(parents=True)
+        (sdir / "rename_pending").write_text("Raw Parts Pricing", encoding="utf-8")
+        hcw.bump_gen(sdir)
+        (sdir / f"timer.{os.getpid()}").touch()
+
+        def fake_deliver(*args, **kwargs):
+            (sdir / "pending").write_text(args[9], encoding="utf-8")
+            (sdir / "sent_at").write_text("now", encoding="utf-8")
+            return True, "now"
+
+        with (
+            mock.patch.object(hcw, "flush_seconds", return_value=0),
+            mock.patch.object(hcw, "session_idle", return_value=True),
+            mock.patch.object(hcw, "confirm_input_idle", return_value=True),
+            mock.patch.object(hcw, "last_activity_epoch", return_value=0.0),
+            mock.patch.object(hcw, "deliver_text", side_effect=fake_deliver) as m_deliver,
+        ):
+            hcw.run_rename(str(sdir), "agy", "", "", "cmux", "S1", "1", "start")
+        self.assertEqual(m_deliver.call_args.args[9], "/rename Raw Parts Pricing")
+        for name in ("pending", "sent_at", "rename_pending"):
+            self.assertFalse((sdir / name).exists(), name)
+
     def test_unescape_pbtxt_and_sanitize(self):
         self.assertEqual(
             hcw._unescape_pbtxt_string(r'Fix \"copy-if-absent\" \342\200\224 merge\\sync'),
@@ -522,149 +619,6 @@ class SessionTitlePreservationTest(unittest.TestCase):
         narrow_bottom = "\n".join(["─" * 40, "❯ /rename Useful Title", "  extra", "─" * 12, "─" * 40])
         box3, _ = hcw.parse_input_box(narrow_bottom)
         self.assertIsNone(box3)
-
-    def test_user_prompt_on_the_pane_cancels_the_post_clear_worker(self):
-        os.environ["CMUX_SURFACE_ID"] = "SURF-9"
-        os.environ.pop("TERM_PROGRAM", None)
-        os.environ.pop("HC_TERMINAL_ID", None)
-        ps = mock.patch.object(hcw, "process_started", return_value="start")
-        ps.start()
-        self.addCleanup(ps.stop)
-        claim = hcw.claim_post_clear("claude", "SURF-9", "/rename alpha")
-        with mock.patch.object(hcw.os, "kill") as m_kill:
-            hcw.cancel_post_clear_workers("claude", "/rename alpha")
-            hcw.cancel_post_clear_workers("claude", "")
-            self.assertTrue(claim.exists())
-            m_kill.assert_not_called()
-            hcw.cancel_post_clear_workers("claude", "a real user prompt")
-            self.assertFalse(claim.exists())
-            m_kill.assert_called_once_with(os.getpid(), signal.SIGTERM)
-
-        # A stale claim whose PID now belongs to another process is removed, never signaled.
-        stale = hcw.claim_post_clear("claude", "SURF-9", "/rename alpha")
-        with (
-            mock.patch.object(hcw, "process_started", return_value="someone else"),
-            mock.patch.object(hcw.os, "kill") as m_kill2,
-        ):
-            hcw.cancel_post_clear_workers("claude", "a real user prompt")
-        self.assertFalse(stale.exists())
-        m_kill2.assert_not_called()
-        ps.stop()
-
-        empty_screen = "\n".join(["─" * 50, "❯ ", "─" * 50])
-
-        def cancel_on_read(_mux, _pane):
-            hcw.cancel_post_clear_workers("claude", "user is back")
-            return empty_screen
-
-        with (
-            mock.patch.object(hcw.os, "kill"),
-            mock.patch.object(hcw, "process_started", return_value="start"),
-            mock.patch.object(hcw, "read_screen", side_effect=cancel_on_read),
-            mock.patch.object(hcw, "type_text", return_value=True) as m_type,
-        ):
-            self.assertFalse(hcw.deliver_claude_rename_after_clear("S1", "cmux", "SURF-9", 123, "start", "T"))
-        m_type.assert_not_called()
-        self.assertEqual(list(hcw.post_clear_claim_dir("claude").glob("*")), [])
-
-    def test_unsent_rename_left_in_box_is_submitted_before_recap(self):
-        os.environ["HARNESS_CACHE_WARMER_SETTLE"] = "0.02"
-        sentinel = self.td / "pending.path"
-        sentinel.write_text("/tmp/handoff.md", encoding="utf-8")
-        rename_cmd = "/rename Title"
-        empty_screen = "\n".join(["─" * 50, "> ", "─" * 50])
-        rename_screen = "\n".join(["─" * 50, f"> {rename_cmd}", "─" * 50])
-        recap_screen = "\n".join(["─" * 50, f"> {hcw.HANDOFF_RECAP_PROMPT}", "─" * 50])
-        with (
-            mock.patch.object(hcw, "process_started", return_value="start"),
-            mock.patch.object(
-                hcw,
-                "read_screen",
-                side_effect=[
-                    empty_screen, empty_screen,   # /clear settled
-                    rename_screen,                # read-back of /rename
-                    rename_screen,                # still in box after failed Enter
-                    empty_screen,                 # gone after one more Enter
-                    empty_screen, empty_screen,   # settled after retry
-                    recap_screen,                 # read-back of recap
-                ],
-            ),
-            mock.patch.object(hcw, "type_text", return_value=True) as m_type,
-            mock.patch.object(hcw, "press_enter", side_effect=[False, True, True]) as m_enter,
-        ):
-            ok = hcw.deliver_agy_recap_after_clear("A1", "cmux", "S1", 123, "start", sentinel, title="Title")
-        self.assertTrue(ok)
-        self.assertEqual(m_type.call_args_list[-1].args, ("cmux", "S1", hcw.HANDOFF_RECAP_PROMPT))
-        self.assertEqual(m_enter.call_count, 3)
-
-    def test_rename_eaten_by_autocomplete_after_failed_enter_still_loads_recap(self):
-        os.environ["HARNESS_CACHE_WARMER_SETTLE"] = "0.02"
-        sentinel = self.td / "pending.path"
-        sentinel.write_text("/tmp/handoff.md", encoding="utf-8")
-        rename_cmd = "/rename Title"
-        empty_screen = "\n".join(["─" * 50, "> ", "─" * 50])
-        rename_screen = "\n".join(["─" * 50, f"> {rename_cmd}", "─" * 50])
-        recap_screen = "\n".join(["─" * 50, f"> {hcw.HANDOFF_RECAP_PROMPT}", "─" * 50])
-        with (
-            mock.patch.object(hcw, "process_started", return_value="start"),
-            mock.patch.object(hcw.time, "sleep"),
-            mock.patch.object(
-                hcw,
-                "read_screen",
-                side_effect=[
-                    empty_screen, empty_screen,   # /clear settled
-                    rename_screen,                # read-back of /rename
-                    rename_screen,                # Enter failed
-                    rename_screen,                # retry eaten by autocomplete
-                    empty_screen,                 # third Enter submitted it
-                    empty_screen, empty_screen,   # settled
-                    recap_screen,                 # read-back of recap
-                ],
-            ),
-            mock.patch.object(hcw, "type_text", return_value=True) as m_type,
-            mock.patch.object(hcw, "press_enter", side_effect=[False, True, True, True]),
-        ):
-            ok = hcw.deliver_agy_recap_after_clear("A1", "cmux", "S1", 123, "start", sentinel, title="Title")
-        self.assertTrue(ok)
-        self.assertEqual(m_type.call_args_list[-1].args, ("cmux", "S1", hcw.HANDOFF_RECAP_PROMPT))
-
-    def test_failed_rename_still_loads_agy_recap(self):
-        os.environ["HARNESS_CACHE_WARMER_SETTLE"] = "0.02"
-        sentinel = self.td / "pending.path"
-        sentinel.write_text("/tmp/handoff.md", encoding="utf-8")
-        empty_screen = "\n".join(["─" * 50, "> ", "─" * 50])
-        recap_screen = "\n".join(["─" * 50, f"> {hcw.HANDOFF_RECAP_PROMPT}", "─" * 50])
-        with (
-            mock.patch.object(hcw, "process_started", return_value="start"),
-            mock.patch.object(
-                hcw,
-                "read_screen",
-                side_effect=[empty_screen, empty_screen, empty_screen, empty_screen, empty_screen, recap_screen],
-            ),
-            mock.patch.object(hcw, "type_text", side_effect=[False, True]) as m_type,
-            mock.patch.object(hcw, "press_enter", return_value=True) as m_enter,
-        ):
-            ok = hcw.deliver_agy_recap_after_clear("A1", "cmux", "S1", 123, "start", sentinel, title="Title")
-        self.assertTrue(ok)
-        self.assertEqual(m_type.call_args_list[-1].args, ("cmux", "S1", hcw.HANDOFF_RECAP_PROMPT))
-        m_enter.assert_called_once_with("cmux", "S1")
-
-    def test_failed_second_enter_is_not_reported_as_renamed(self):
-        os.environ["HARNESS_CACHE_WARMER_SETTLE"] = "0.02"
-        rename_cmd = "/rename alpha"
-        empty_screen = "\n".join(["─" * 50, "❯ ", "─" * 50])
-        rename_screen = "\n".join(["─" * 50, f"❯ {rename_cmd}", "─" * 50])
-        with (
-            mock.patch.object(hcw, "process_started", return_value="start"),
-            mock.patch.object(
-                hcw, "read_screen", side_effect=[empty_screen, empty_screen, rename_screen, rename_screen]
-            ),
-            mock.patch.object(hcw, "type_text", return_value=True),
-            mock.patch.object(hcw, "press_enter", side_effect=[True, False]) as m_enter,
-        ):
-            ok = hcw.deliver_claude_rename_after_clear("S1", "cmux", "SURF-1", 123, "start", "alpha")
-        self.assertFalse(ok)
-        self.assertEqual(m_enter.call_count, 2)
 
     def test_agy_title_from_pbtxt_and_sqlite_fallback(self):
         app_dir = self.td / ".agy-sigint" / ".gemini" / "antigravity-cli"
@@ -738,99 +692,6 @@ class SessionTitlePreservationTest(unittest.TestCase):
             hcw.resolve_preserved_title("agy", "conv-1", str(tpath), str(handoff)),
             "Fixing Agy Auto Handoff Resume",
         )
-
-    def test_deliver_agy_recap_with_title_renames_before_recap(self):
-        os.environ["HARNESS_CACHE_WARMER_SETTLE"] = "0.02"
-        sentinel = self.td / "pending.path"
-        sentinel.write_text("/tmp/handoff.md", encoding="utf-8")
-        title = "AI Swarm Deslop and Chaos Integration"
-        rename_cmd = f"/rename {title}"
-        empty_screen = "\n".join(["─" * 50, "> ", "─" * 50])
-        rename_screen = "\n".join(["─" * 50, f"> {rename_cmd}", "─" * 50])
-        recap_screen = "\n".join(["─" * 50, f"> {hcw.HANDOFF_RECAP_PROMPT}", "─" * 50])
-
-        with (
-            mock.patch.object(hcw, "process_started", return_value="start"),
-            mock.patch.object(
-                hcw,
-                "read_screen",
-                side_effect=[
-                    empty_screen,   # wait /clear empty
-                    empty_screen,   # wait /clear settle
-                    rename_screen,  # exact read-back for /rename
-                    empty_screen,   # /rename slash re-check (already submitted)
-                    empty_screen,   # wait /rename empty
-                    empty_screen,   # wait /rename settle
-                    recap_screen,   # exact read-back for recap
-                ],
-            ),
-            mock.patch.object(hcw, "type_text", return_value=True) as m_type,
-            mock.patch.object(hcw, "press_enter", return_value=True) as m_enter,
-        ):
-            ok = hcw.deliver_agy_recap_after_clear("A1", "cmux", "S1", 123, "start", sentinel, title=title)
-        self.assertTrue(ok)
-        self.assertEqual(
-            [c.args for c in m_type.call_args_list],
-            [("cmux", "S1", rename_cmd), ("cmux", "S1", hcw.HANDOFF_RECAP_PROMPT)],
-        )
-        self.assertEqual(m_enter.call_count, 2)
-
-        # If a draft appears while settling after /rename, abort before sending recap.
-        draft_screen = "\n".join(["─" * 50, "> user returned", "─" * 50])
-        with (
-            mock.patch.object(hcw, "process_started", return_value="start"),
-            mock.patch.object(
-                hcw,
-                "read_screen",
-                side_effect=[
-                    empty_screen,
-                    empty_screen,
-                    rename_screen,
-                    empty_screen,
-                    empty_screen,
-                    draft_screen,
-                ],
-            ),
-            mock.patch.object(hcw, "type_text", return_value=True) as m_type2,
-            mock.patch.object(hcw, "press_enter", return_value=True) as m_enter2,
-        ):
-            ok2 = hcw.deliver_agy_recap_after_clear("A1", "cmux", "S1", 123, "start", sentinel, title=title)
-        self.assertFalse(ok2)
-        m_type2.assert_called_once_with("cmux", "S1", rename_cmd)
-        self.assertEqual(m_enter2.call_count, 1)
-
-    def test_deliver_claude_rename_after_clear(self):
-        os.environ["HARNESS_CACHE_WARMER_SETTLE"] = "0.02"
-        title = "alpha-msa"
-        rename_cmd = f"/rename {title}"
-        empty_screen = "\n".join(["─" * 50, "❯ ", "─" * 50])
-        rename_screen = "\n".join(["─" * 50, f"❯ {rename_cmd}", "─" * 50])
-
-        with (
-            mock.patch.object(hcw, "process_started", return_value="start"),
-            mock.patch.object(
-                hcw,
-                "read_screen",
-                side_effect=[empty_screen, empty_screen, rename_screen, empty_screen],
-            ),
-            mock.patch.object(hcw, "type_text", return_value=True) as m_type,
-            mock.patch.object(hcw, "press_enter", return_value=True) as m_enter,
-        ):
-            ok = hcw.deliver_claude_rename_after_clear("S1", "cmux", "SURF-1", 123, "start", title)
-        self.assertTrue(ok)
-        m_type.assert_called_once_with("cmux", "SURF-1", rename_cmd)
-        m_enter.assert_called_once_with("cmux", "SURF-1")
-
-        # hc terminal uses single-call hc_submit.
-        with (
-            mock.patch.object(hcw, "process_started", return_value="start"),
-            mock.patch.object(hcw, "read_screen", side_effect=[empty_screen, empty_screen]),
-            mock.patch.object(hcw, "hc_submit", return_value="ok") as m_hc,
-        ):
-            ok_hc = hcw.deliver_claude_rename_after_clear("S1", "hc", "t7", 123, "start", title)
-        self.assertTrue(ok_hc)
-        m_hc.assert_called_once_with("claude", "S1", "t7", rename_cmd)
-
 
 class DeliverConcurrencyTest(unittest.TestCase):
     def setUp(self):

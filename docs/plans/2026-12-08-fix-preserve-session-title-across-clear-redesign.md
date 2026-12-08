@@ -43,7 +43,7 @@ after
 - After `/rename` is sent, the worker clears `pending` and `sent_at` under the lock when gen still matches, since no hook will.
 - `.title` sidecar holds the handoff path and title as JSON; the hook claims it by rename right after claiming the sentinel and before any early exit, and applies it only when the handoff path matches. Step 1 always writes or unlinks it, so a stale one never survives.
 - `_recap_title/<pane>` holds `{owner_start, title}`, is written just before the recap is typed and unlinked when the recap is not sent; the recap branch applies it only when the agy owner start matches. No TTL.
-- The run_timer/clear-handoff preamble (flush sleep, gen check, idle wait) is extracted once and shared by the rename worker.
+- The rename worker reuses `session_idle`, `confirm_input_idle` and `deliver_text`; it adds no new idle or send logic.
 - Claude Code older than `sessionTitle` support ignores unknown fields; README gains the minimum version for title preservation.
 
 ## Build steps

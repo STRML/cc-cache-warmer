@@ -166,6 +166,30 @@ def claim_sentinel(sentinel: str) -> tuple[str, float] | None:
     return handoff_path, armed_at
 
 
+def claim_title(sentinel: str, handoff_path: str) -> str:
+    """Claim the warmer's title sidecar with the sentinel; return its title only for this handoff."""
+    sidecar = f"{sentinel}.title"
+    claimed = f"{sidecar}.claiming.{os.getpid()}"
+    try:
+        os.rename(sidecar, claimed)
+    except OSError:
+        return ""
+    try:
+        with open(claimed, encoding="utf-8") as f:
+            data = json.load(f)
+    except Exception:
+        data = {}
+    finally:
+        try:
+            os.remove(claimed)
+        except OSError:
+            pass
+    if not isinstance(data, dict) or data.get("handoff") != handoff_path:
+        return ""
+    title = data.get("title")
+    return title.strip() if isinstance(title, str) else ""
+
+
 def _agy_brain_root_for(data: dict) -> str | None:
     for key in ("transcriptPath", "transcript_path", "artifactDirectoryPath", "artifact_directory_path"):
         val = data.get(key)
@@ -281,6 +305,7 @@ def main(argv: list[str] | None = None) -> None:
     if not claimed:
         empty_exit(harness)
     handoff_path, armed_at = claimed
+    session_title = claim_title(sentinel, handoff_path)
 
     if not os.path.isfile(handoff_path):
         empty_exit(harness)
@@ -353,17 +378,11 @@ def main(argv: list[str] | None = None) -> None:
         )
 
     if harness == "claude":
-        print(
-            json.dumps(
-                {
-                    "systemMessage": banner,
-                    "hookSpecificOutput": {
-                        "hookEventName": "SessionStart",
-                        "additionalContext": context,
-                    },
-                }
-            )
-        )
+        hook_output = {"hookEventName": "SessionStart", "additionalContext": context}
+        if session_title:
+            # Restores the pre-clear title (Claude Code applies sessionTitle on source "clear").
+            hook_output["sessionTitle"] = session_title
+        print(json.dumps({"systemMessage": banner, "hookSpecificOutput": hook_output}))
     else:
         # Omit `metadata` (e.g. user_markdown): agy's hookcaller ScrubInternalFields
         # panics ("type mismatch: cannot convert string to message") on map<string, string>

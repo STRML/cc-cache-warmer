@@ -512,7 +512,7 @@ check 53 "a prompt during a held hc send cancels it" eval "[ -s '$T/hc-started' 
 setup r54; transcript 1h 200000; unset CMUX_SURFACE_ID; export HC_TERMINAL_ID=t7 FAKE_HC_HOLD=30 FAKE_HC_STARTED="$T/hc-started" CC_CACHE_WARMER_HC_HOLD=1; hook Stop; wait_fire; sleep 1
 check 54 "an hc send held past HC_HOLD is dropped" eval "[ -s '$T/hc-started' ] && no_sends && has_log 'abort: hc send held' && pid_dead '$T/hc-started'"
 
-# Row 55: Claude Code handoff preserves pre-clear custom-title across /clear via /rename.
+# Row 55: Claude handoff pairs the pre-clear title with the sentinel; SessionStart returns it, nothing is typed.
 setup r55
 printf '{"action":"handoff","pings":0}\n' >"$HARNESS_CACHE_WARMER_CONFIG"
 transcript 1h 200000
@@ -522,53 +522,75 @@ sent=$(cat "$CLAUDE_PLUGIN_DATA/S1/pending" 2>/dev/null) || sent=""
 [ -n "$sent" ] && hook UserPromptSubmit "$sent"
 arm_handoff_sentinel "$PROJ"
 hook Stop; sleep $((FLUSH + SETTLE + SETTLE + 4))
-check 55 "Claude handoff restores pre-clear custom-title via /rename after /clear" \
-  eval "grep -q '^send --surface SURF-1 /clear$' '$FAKE_LOG' && grep -q '^send --surface SURF-1 /rename Raw Parts Pricing$' '$FAKE_LOG' && has_log 'handoff: renamed (Raw Parts Pricing)'"
+python3 -c 'import json,sys; print(json.dumps({"session_id":"S2","cwd":sys.argv[1],"source":"clear"}))' "$PROJ" |
+  python3 "$LOADER" --harness claude >"$T/session-start.json"
+check 55 "Claude handoff restores the pre-clear title through SessionStart sessionTitle, with no /rename typed" \
+  python3 - "$FAKE_LOG" "$T/session-start.json" <<'PY'
+import json, sys
+calls = open(sys.argv[1], encoding="utf-8").read().splitlines()
+out = json.load(open(sys.argv[2], encoding="utf-8"))["hookSpecificOutput"]
+ok = "send --surface SURF-1 /clear" in calls and not any("/rename" in c for c in calls)
+sys.exit(0 if ok and out.get("sessionTitle") == "Raw Parts Pricing" else 1)
+PY
 
-# Row 56: agy handoff preserves pre-clear annotation title via /rename BEFORE sending recap prompt.
+# agy_new_session EVENT [EXTRA_JSON]: an agy hook from the post-/clear conversation A2.
+agy_new_session() {
+  python3 -c '
+import json, sys
+d = {"conversationId":"A2","transcriptPath":sys.argv[1],"hookEventName":sys.argv[2],"cwd":sys.argv[3]}
+if sys.argv[4]:
+    d.update(json.loads(sys.argv[4]))
+print(json.dumps(d))
+' "$TR2" "$1" "$PROJ" "${2:-}" | "$WARMER" --harness agy "$1" >/dev/null
+}
+
+# agy_handoff_to_recap: run an agy idle handoff through /clear and the recap prompt of conversation A2.
+agy_handoff_to_recap() {
+  export HARNESS_CACHE_WARMER_DATA="$T/data"
+  export AGY_PID=$CLAUDE_PID
+  export FAKE_PROMPT_PREFIX='> '
+  printf '{"agy":{"action":"handoff","pings":0,"delay":%d}}\n' "$SLEEP" >"$HARNESS_CACHE_WARMER_CONFIG"
+  AGY_APP="$HOME/.gemini/antigravity-cli"
+  mkdir -p "$AGY_APP/annotations" "$AGY_APP/brain/A1/.system_generated/logs" "$AGY_APP/brain/A2/.system_generated/logs"
+  TR="$AGY_APP/brain/A1/.system_generated/logs/transcript.jsonl"
+  TR2="$AGY_APP/brain/A2/.system_generated/logs/transcript.jsonl"
+  printf 'title:"AI Swarm Deslop and Chaos Integration"\n' >"$AGY_APP/annotations/A1.pbtxt"
+  agy_transcript 250000
+  agy_hook Stop >/dev/null; wait_fire
+  sent=$(cat "$T/data/A1/pending" 2>/dev/null) || sent=""
+  [ -n "$sent" ] && agy_hook PreInvocation "$(python3 -c 'import json,sys; print(json.dumps({"lastUserInput":sys.argv[1]}))' "$sent")" >/dev/null
+  arm_handoff_sentinel "$PROJ"
+  agy_hook Stop >/dev/null
+  for _ in $(seq 80); do grep -q '^send --surface SURF-1 \[cache-warmer\] Handoff auto-loaded' "$FAKE_LOG" && break; sleep 0.25; done
+  cp "$TR" "$TR2"
+  recap=$(python3 -c 'import importlib.machinery as m, importlib.util as u, sys; l = m.SourceFileLoader("h", sys.argv[1]); mod = u.module_from_spec(u.spec_from_loader("h", l)); l.exec_module(mod); print(mod.HANDOFF_RECAP_PROMPT)' "$WARMER")
+  agy_new_session PreInvocation "$(python3 -c 'import json,sys; print(json.dumps({"lastUserInput":sys.argv[1]}))' "$recap")"
+}
+
+# Row 56: the agy recap loads first; the new session renames itself after the recap turn ends.
 setup r56
-export HARNESS_CACHE_WARMER_DATA="$T/data"
-export AGY_PID=$CLAUDE_PID
-export FAKE_PROMPT_PREFIX='> '
-printf '{"agy":{"action":"handoff","pings":0,"delay":%d}}\n' "$SLEEP" >"$HARNESS_CACHE_WARMER_CONFIG"
-AGY_APP="$HOME/.gemini/antigravity-cli"
-mkdir -p "$AGY_APP/annotations" "$AGY_APP/brain/A1/.system_generated/logs"
-TR="$AGY_APP/brain/A1/.system_generated/logs/transcript.jsonl"
-printf 'title:"AI Swarm Deslop and Chaos Integration"\n' >"$AGY_APP/annotations/A1.pbtxt"
-agy_transcript 250000
-agy_hook Stop >/dev/null; wait_fire
-sent=$(cat "$T/data/A1/pending" 2>/dev/null) || sent=""
-[ -n "$sent" ] && agy_hook PreInvocation "$(python3 -c 'import json,sys; print(json.dumps({"lastUserInput":sys.argv[1]}))' "$sent")" >/dev/null
-arm_handoff_sentinel "$PROJ"
-agy_hook Stop >/dev/null; sleep $((FLUSH + SETTLE + SETTLE + 5))
-check 56 "agy handoff restores pre-clear title via /rename before recap prompt" \
-  python3 - "$FAKE_LOG" "$T/data/warmer.log" <<'PY'
-import sys
+agy_handoff_to_recap
+agy_new_session Stop; sleep $((FLUSH + SETTLE + SETTLE + 5))
+check 56 "agy restores the pre-clear title with /rename in the new session, after the recap" \
+  python3 - "$FAKE_LOG" "$T/data/warmer.log" "$T/data/A2" <<'PY'
+import os, sys
 calls = open(sys.argv[1], encoding="utf-8").read().splitlines()
 log = open(sys.argv[2], encoding="utf-8").read()
 clear_i = next((i for i, l in enumerate(calls) if l == "send --surface SURF-1 /clear"), -1)
-rename_i = next((i for i, l in enumerate(calls) if l == "send --surface SURF-1 /rename AI Swarm Deslop and Chaos Integration"), -1)
 recap_i = next((i for i, l in enumerate(calls) if l.startswith("send --surface SURF-1 [cache-warmer] Handoff auto-loaded")), -1)
-ok = 0 <= clear_i < rename_i < recap_i and "handoff: renamed (AI Swarm Deslop and Chaos Integration)" in log and "handoff: loaded recap" in log
+rename_i = next((i for i, l in enumerate(calls) if l == "send --surface SURF-1 /rename AI Swarm Deslop and Chaos Integration"), -1)
+leftover = [n for n in ("pending", "rename_pending") if os.path.exists(os.path.join(sys.argv[3], n))]
+ok = 0 <= clear_i < recap_i < rename_i and "A2 handoff: renamed (AI Swarm Deslop and Chaos Integration)" in log and not leftover
 sys.exit(0 if ok else 1)
 PY
 
-# Row 58: the user prompts in the new session right after /clear; the post-clear rename must not run.
+# Row 58: a real prompt in the new agy session before its recap turn ends cancels the rename.
 setup r58
-printf '{"action":"handoff","pings":0}\n' >"$HARNESS_CACHE_WARMER_CONFIG"
-transcript 1h 200000
-printf '{"type":"custom-title","customTitle":"Raw Parts Pricing","sessionId":"S1"}\n' >>"$TR"
-hook Stop; wait_fire
-sent=$(cat "$CLAUDE_PLUGIN_DATA/S1/pending" 2>/dev/null) || sent=""
-[ -n "$sent" ] && hook UserPromptSubmit "$sent"
-arm_handoff_sentinel "$PROJ"
-hook Stop
-for _ in $(seq 60); do grep -q '^send --surface SURF-1 /clear$' "$FAKE_LOG" && break; sleep 0.2; done
-python3 -c 'import json,sys; print(json.dumps({"session_id":"S2","transcript_path":sys.argv[1],"hook_event_name":"UserPromptSubmit","prompt":"what changed overnight","cwd":sys.argv[2]}))' \
-  "$TR" "$PROJ" | "$WARMER" --harness claude UserPromptSubmit
-sleep $((FLUSH + SETTLE + SETTLE + 4))
-check 58 "a user prompt after /clear cancels the pending /rename" \
-  eval "grep -q '^send --surface SURF-1 /clear$' '$FAKE_LOG' && ! grep -q '/rename' '$FAKE_LOG' && [ -z \"\$(ls -A '$CLAUDE_PLUGIN_DATA/_post_clear' 2>/dev/null)\" ]"
+agy_handoff_to_recap
+agy_new_session PreInvocation '{"lastUserInput":"what changed overnight"}'
+agy_new_session Stop; sleep $((FLUSH + SETTLE + SETTLE + 5))
+check 58 "a user prompt in the new agy session cancels the pending /rename" \
+  eval "grep -q 'Handoff auto-loaded' '$FAKE_LOG' && ! grep -q '/rename' '$FAKE_LOG' && [ ! -e '$T/data/A2/rename_pending' ]"
 
 echo "$FAILS failed" | tee -a "$RESULTS"
 exit $((FAILS > 0))
