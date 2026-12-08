@@ -29,6 +29,23 @@ after
 | D | C5 poisoned-title filter too broad (1-3) | Guessed title shapes without querying the data | Querying conversation_summaries first | Done: matches only `Cache-Warmer Handoff Recap`, the one shape in the data (fixed per round-4 report) |
 | E | second-Enter reported as success (1), title truncation (1), deadline vs settle (2) | Unchecked return value; an arbitrary cap; a time window as cancellation | Return-value sweep | Fixed in rounds 2-3; the deadline is gone with group A |
 
+## Verified facts (2026-12-08)
+
+- Claude Code 2.1.339 applies `hookSpecificOutput.sessionTitle` from SessionStart on source `startup` and `clear` (tmux run: the post-`/clear` transcript holds `customTitle` from the hook).
+- agy `/rename T` is a local command: one Enter prints `Conversation renamed to: T`, writes `annotations/<id>.pbtxt`, adds no transcript step and starts no model turn, so no PreInvocation clears `pending`. The title survived a later model turn (auto-titler) in both the annotation and `conversation_summaries`.
+- agy hook output has only `injectSteps`; no title field.
+
+## Review folded in (fable-review, 2026-12-08)
+
+- The agy recap itself is still typed by the old worker, as on main. Pre-existing, out of scope for this branch; the branch adds no new cross-session typing.
+- Rename arming mirrors `handoff_pending`: `on_stop` checks `rename_pending` before the `disabled`/`done` early returns and does not read `own_turn`. A repeat Stop re-arms.
+- `rename_pending` is unlinked beside `handoff_pending` on a real prompt (the worker has no SIGTERM cleanup).
+- After `/rename` is sent, the worker clears `pending` and `sent_at` under the lock when gen still matches, since no hook will.
+- `.title` sidecar holds the handoff path and title as JSON; the hook claims it by rename right after claiming the sentinel and before any early exit, and applies it only when the handoff path matches. Step 1 always writes or unlinks it, so a stale one never survives.
+- `_recap_title/<pane>` holds `{owner_start, title}`, is written just before the recap is typed and unlinked when the recap is not sent; the recap branch applies it only when the agy owner start matches. No TTL.
+- The run_timer/clear-handoff preamble (flush sleep, gen check, idle wait) is extracted once and shared by the rename worker.
+- Claude Code older than `sessionTitle` support ignores unknown fields; README gains the minimum version for title preservation.
+
 ## Build steps
 
 1. `run_clear_handoff`: before `/clear`, Claude writes `sanitize_session_title(title)` to `<sentinel>.title` (atomic tmp + rename); agy writes it to `<data>/_recap_title/<pane key>`. Delete `post_claim`.
@@ -38,7 +55,7 @@ after
 5. New `run_rename` worker: flush sleep, gen check, settle-and-empty-box check, then `deliver_text(..., "/rename T", None, my_gen=gen)`; unlink `rename_pending` under the lock on any outcome. A real prompt cancels it through `kill_timers`; `deliver_text` already gates on gen.
 6. Delete `deliver_claude_rename_after_clear`, the rename part of `deliver_agy_recap_after_clear` (back to main's recap-only body), `claim_post_clear`, `cancel_post_clear_workers`, `agy_prompt_text`, `_flush_own_text`, `_box_holds` if unused, and the hook wiring in `main`.
 7. Tests: unit tests for 1-5; e2e rows 55 (Claude: SessionStart output carries `sessionTitle`, no `/rename` typed), 56 (agy: recap, then `/rename` only after the recap Stop), 58 (agy: a user prompt in the new session before the rename timer fires leaves no `/rename`), 59 (rename failure never touches the recap).
-8. Real surface: one interactive Claude Code run in tmux with the plugin, `/clear` after a handoff, confirm the new transcript's `custom-title` (only `startup` was verified so far).
+8. Real surface: Claude Code 2.1.339 applies a SessionStart `sessionTitle` on source `clear` too (verified 2026-12-08 in tmux: `/clear` wrote `customTitle` from the hook into the new session's transcript). Repeat once with the plugin installed after the rebuild.
 
 ## Failure matrix
 
