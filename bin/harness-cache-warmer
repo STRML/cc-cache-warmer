@@ -53,13 +53,15 @@ HANDOFF_RECAP_PROMPT = (
 LOG_MAX_BYTES = 1_000_000
 SENTINEL_TTL_SECONDS = 24 * 3600
 
-# Matches both plain horizontal rules (`────`) and Claude Code's titled top border
-# (`──── Session Title ─`) shown after `/rename`.
-RULE_RE = re.compile(r"^(?:─+|─+\s+\S.*?\s+─+)\s*$")
+# A box's bottom edge is always a plain rule. Only its top edge can carry Claude Code's
+# session title (`──── Session Title ─`, shown after `/rename`), so a titled line is never
+# accepted as a bottom edge: a user line that looks like one cannot end the box early.
+RULE_RE = re.compile(r"^─+\s*$")
+TITLED_RULE_RE = re.compile(r"^─+\s+\S.*?\s+─+\s*$")
+POST_CLEAR_WINDOW_S = 20.0
 PROMPT_PREFIX_RE = re.compile(r"^[>❯](?:[ \t]|$)")
 SPINNER_RE = re.compile(r"[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏⣟⣯⣷⣾⣽⣻⢿⡿]")
 WORKTREE_PATH_RE = re.compile(r"/\.gemini/antigravity[^/]*/worktrees/")
-MAX_SESSION_TITLE_CHARS = 120
 GENERIC_SESSION_TITLES = {
     "",
     "new conversation",
@@ -72,7 +74,7 @@ GENERIC_SESSION_TITLES = {
     "claude code",
 }
 POISONED_TITLE_RE = re.compile(
-    r"^(?:\[cache[- ]warmer\]|cache[- ]warmer\b|idle\s+handoff\b|handoff\s+auto[- ]loaded\b)",
+    r"^(?:\[cache[- ]warmer\]|cache[- ]warmer\s+handoff\b|handoff\s+auto[- ]loaded\b)",
     re.IGNORECASE,
 )
 PBTXT_TITLE_RE = re.compile(r'(?m)^[ \t]*title[ \t]*:[ \t]*"((?:[^"\\]|\\.)*)"')
@@ -685,19 +687,11 @@ def _unescape_pbtxt_string(raw: str) -> str:
     return out.decode("utf-8", errors="replace")
 
 
-def sanitize_session_title(raw: str, max_chars: int = MAX_SESSION_TITLE_CHARS) -> str:
-    """Normalize a session title into a safe single-line argument for `/rename`."""
+def sanitize_session_title(raw: str) -> str:
+    """Normalize a session title into a safe single-line argument for `/rename`, keeping its full length."""
     if not isinstance(raw, str):
         return ""
-    cleaned = re.sub(r"[\x00-\x1f\x7f\s]+", " ", raw).strip()
-    if not cleaned:
-        return ""
-    if len(cleaned) > max_chars:
-        cut = cleaned[:max_chars].rstrip()
-        if " " in cut and cut.rfind(" ") >= int(max_chars * 0.6):
-            cut = cut[: cut.rfind(" ")]
-        cleaned = cut.rstrip(" ,;:-")
-    return cleaned
+    return re.sub(r"[\x00-\x1f\x7f\s]+", " ", raw).strip()
 
 
 def is_usable_session_title(raw: str) -> bool:
@@ -1133,14 +1127,16 @@ def parse_input_box(screen: str) -> tuple[list[str] | None, bool]:
     input box is visible (e.g. a modal permission dialog).
     """
     raw_lines = screen.replace("\u00a0", " ").splitlines()
-    rule_indices = [i for i, ln in enumerate(raw_lines) if RULE_RE.match(ln)]
+    rule_indices = [
+        i for i, ln in enumerate(raw_lines) if RULE_RE.match(ln) or TITLED_RULE_RE.match(ln)
+    ]
     if len(rule_indices) < 2:
         return None, False
 
     chosen: tuple[int, int] | None = None
     for k in range(len(rule_indices) - 2, -1, -1):
         top, bot = rule_indices[k], rule_indices[k + 1]
-        if bot <= top + 1:
+        if bot <= top + 1 or not RULE_RE.match(raw_lines[bot]):
             continue
         if PROMPT_PREFIX_RE.match(raw_lines[top + 1]):
             chosen = (top, bot)
@@ -1722,7 +1718,7 @@ def deliver_text(
             unlink_quiet(sdir / "pending_pings")
         unlink_quiet(sdir / f"timer.{os.getpid()}")
 
-    if not press_enter(mux, pane):
+    def _rollback_unsent() -> None:
         with session_lock(sdir):
             if sdir.is_dir() and read_gen(sdir) == my_gen and (sdir / "pending").exists():
                 if next_pings is not None:
@@ -1732,6 +1728,9 @@ def deliver_text(
                 unlink_quiet(sdir / "sent_at")
                 if handoff_meta is not None:
                     unlink_quiet(sdir / "handoff_pending")
+
+    if not press_enter(mux, pane):
+        _rollback_unsent()
         log_line(harness, sid, "error: send failed")
         return False, now_iso
 
@@ -1748,8 +1747,10 @@ def deliver_text(
                 if box2 is not None and not busy2 and box_holds_exact(box2, text):
                     with session_lock(sdir):
                         still_pending = sdir.is_dir() and read_gen(sdir) == my_gen and (sdir / "pending").exists()
-                    if still_pending:
-                        press_enter(mux, pane)
+                    if still_pending and not press_enter(mux, pane):
+                        _rollback_unsent()
+                        log_line(harness, sid, "error: send failed")
+                        return False, now_iso
 
     return True, now_iso
 
@@ -1992,11 +1993,21 @@ def _post_clear_guards_ok(
     sid: str,
     owner_pid: int,
     owner_start: str,
+    deadline: float,
     sentinel_path: Path | None = None,
 ) -> bool:
+    """Guards for the steps after `/clear`.
+
+    `/clear` starts a new session id, so the prompt hook (which cancels workers by session
+    directory) cannot reach this worker. A fixed window from `/clear` bounds how long it may
+    still type into the pane, so it never acts once the user is back and working.
+    """
     if not owner_start or process_started(owner_pid) != owner_start:
         proc_name = "claude" if harness == "claude" else "agy"
         log_line(harness, sid, f"skip: {proc_name} exited")
+        return False
+    if time.monotonic() > deadline:
+        log_line(harness, sid, "skip: post-clear window passed")
         return False
     if sentinel_path is not None and not sentinel_path.exists():
         log_line(harness, sid, "skip: handoff already loaded")
@@ -2011,15 +2022,16 @@ def _wait_post_clear_idle(
     pane: str,
     owner_pid: int,
     owner_start: str,
+    deadline: float,
     sentinel_path: Path | None = None,
     settle_wait: float | None = None,
 ) -> bool:
     """Wait for a post-handoff slash command (`/clear` or `/rename`) to settle into an empty box."""
     settle = settle_seconds() if settle_wait is None else settle_wait
-    deadline = time.monotonic() + max(2.0, settle_seconds() * 5.0)
+    settle_deadline = time.monotonic() + max(2.0, settle_seconds() * 5.0)
     cleared = False
-    while time.monotonic() < deadline:
-        if not _post_clear_guards_ok(harness, sid, owner_pid, owner_start, sentinel_path):
+    while time.monotonic() < settle_deadline:
+        if not _post_clear_guards_ok(harness, sid, owner_pid, owner_start, deadline, sentinel_path):
             return False
         screen = read_screen(mux, pane)
         if screen is not None:
@@ -2034,7 +2046,7 @@ def _wait_post_clear_idle(
         return False
 
     time.sleep(settle)
-    if not _post_clear_guards_ok(harness, sid, owner_pid, owner_start, sentinel_path):
+    if not _post_clear_guards_ok(harness, sid, owner_pid, owner_start, deadline, sentinel_path):
         return False
     screen = read_screen(mux, pane)
     if screen is None:
@@ -2060,6 +2072,7 @@ def _submit_post_clear_text(
     pane: str,
     owner_pid: int,
     owner_start: str,
+    deadline: float,
     text: str,
     abort_label: str,
     sentinel_path: Path | None = None,
@@ -2072,7 +2085,7 @@ def _submit_post_clear_text(
         log_line(harness, sid, "error: send failed")
         return False
 
-    if not _post_clear_guards_ok(harness, sid, owner_pid, owner_start, sentinel_path):
+    if not _post_clear_guards_ok(harness, sid, owner_pid, owner_start, deadline, sentinel_path):
         return False
 
     matched = False
@@ -2093,15 +2106,22 @@ def _submit_post_clear_text(
         log_line(harness, sid, "error: send failed")
         return False
 
-    if text.startswith("/"):
-        time.sleep(0.4)
-        if _post_clear_guards_ok(harness, sid, owner_pid, owner_start, sentinel_path):
-            screen2 = read_screen(mux, pane)
-            if screen2 is not None:
-                box2, busy2 = parse_input_box(screen2)
-                if box2 is not None and not busy2 and box_holds_exact(box2, text):
-                    press_enter(mux, pane)
-
+    if not text.startswith("/"):
+        return True
+    # A slash-command autocomplete popup can consume the first Enter and leave the command
+    # alone in the box; press once more, and report failure if that press fails.
+    time.sleep(0.4)
+    if not _post_clear_guards_ok(harness, sid, owner_pid, owner_start, deadline, sentinel_path):
+        return False
+    screen2 = read_screen(mux, pane)
+    if screen2 is None:
+        return True
+    box2, busy2 = parse_input_box(screen2)
+    if box2 is None or busy2 or not box_holds_exact(box2, text):
+        return True
+    if not press_enter(mux, pane):
+        log_line(harness, sid, "error: send failed")
+        return False
     return True
 
 
@@ -2114,18 +2134,23 @@ def deliver_agy_recap_after_clear(
     sentinel_path: Path,
     title: str = "",
 ) -> bool:
-    """Wait for `/clear` to settle, restore session title via `/rename`, then trigger read-only recap."""
-    if not _wait_post_clear_idle("agy", sid, mux, pane, owner_pid, owner_start, sentinel_path):
+    """Wait for `/clear` to settle, restore session title via `/rename`, then trigger read-only recap.
+
+    The rename is best effort: if it cannot be submitted, the recap that loads the handoff still runs.
+    """
+    deadline = time.monotonic() + POST_CLEAR_WINDOW_S
+    if not _wait_post_clear_idle("agy", sid, mux, pane, owner_pid, owner_start, deadline, sentinel_path):
         return False
 
     clean_title = sanitize_session_title(title)
     if clean_title:
         rename_cmd = f"/rename {clean_title}"
-        if not _submit_post_clear_text(
-            "agy", sid, mux, pane, owner_pid, owner_start, rename_cmd, "rename", sentinel_path
+        if _submit_post_clear_text(
+            "agy", sid, mux, pane, owner_pid, owner_start, deadline, rename_cmd, "rename", sentinel_path
         ):
-            return False
-        log_line("agy", sid, f"handoff: renamed ({clean_title})")
+            log_line("agy", sid, f"handoff: renamed ({clean_title})")
+        else:
+            log_line("agy", sid, "handoff: rename not sent, loading recap anyway")
         if not _wait_post_clear_idle(
             "agy",
             sid,
@@ -2133,13 +2158,14 @@ def deliver_agy_recap_after_clear(
             pane,
             owner_pid,
             owner_start,
+            deadline,
             sentinel_path,
             settle_wait=min(0.5, settle_seconds()),
         ):
             return False
 
     if not _submit_post_clear_text(
-        "agy", sid, mux, pane, owner_pid, owner_start, HANDOFF_RECAP_PROMPT, "recap", sentinel_path
+        "agy", sid, mux, pane, owner_pid, owner_start, deadline, HANDOFF_RECAP_PROMPT, "recap", sentinel_path
     ):
         return False
 
@@ -2159,11 +2185,12 @@ def deliver_claude_rename_after_clear(
     clean_title = sanitize_session_title(title)
     if not clean_title:
         return False
-    if not _wait_post_clear_idle("claude", sid, mux, pane, owner_pid, owner_start):
+    deadline = time.monotonic() + POST_CLEAR_WINDOW_S
+    if not _wait_post_clear_idle("claude", sid, mux, pane, owner_pid, owner_start, deadline):
         return False
     rename_cmd = f"/rename {clean_title}"
     if not _submit_post_clear_text(
-        "claude", sid, mux, pane, owner_pid, owner_start, rename_cmd, "rename"
+        "claude", sid, mux, pane, owner_pid, owner_start, deadline, rename_cmd, "rename"
     ):
         return False
     log_line("claude", sid, f"handoff: renamed ({clean_title})")
