@@ -2078,6 +2078,8 @@ def _submit_post_clear_text(
     sentinel_path: Path | None = None,
 ) -> bool:
     """Type, verify exact read-back, and submit `text` into an empty post-`/clear` box."""
+    if not _post_clear_guards_ok(harness, sid, owner_pid, owner_start, deadline, sentinel_path):
+        return False
     if mux == "hc":
         return hc_submit(harness, sid, pane, text) == "ok"
 
