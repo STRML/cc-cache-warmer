@@ -475,13 +475,17 @@ class SessionTitlePreservationTest(unittest.TestCase):
         os.environ.update(self.old_env)
         self.tmp.cleanup()
 
-    def test_title_sidecar_is_always_written_or_removed(self):
+    def test_title_sidecar_is_named_for_one_sentinel_and_always_replaced(self):
         sentinel = self.td / "proj.path"
-        sidecar = self.td / "proj.path.title"
-        hcw.write_title_sidecar(sentinel, "/h/a.md", "Raw Parts Pricing")
+        sentinel.write_text("/h/a.md", encoding="utf-8")
+        sidecar = hcw.write_title_sidecar(sentinel, "/h/a.md", "Raw Parts Pricing")
+        self.assertEqual(sidecar.name, f"proj.path.{sentinel.stat().st_mtime_ns}.title")
         self.assertEqual(json.loads(sidecar.read_text()), {"handoff": "/h/a.md", "title": "Raw Parts Pricing"})
+        os.utime(sentinel, ns=(1, 1))
         hcw.write_title_sidecar(sentinel, "/h/b.md", "")
-        self.assertFalse(sidecar.exists())
+        self.assertEqual(list(self.td.glob("proj.path.*.title")), [])
+        with mock.patch.object(hcw, "write_atomic", side_effect=OSError("disk full")):
+            self.assertIsNone(hcw.write_title_sidecar(sentinel, "/h/a.md", "T"))
 
     def _run_loader(self, cwd: Path, sidecar: dict | None) -> dict:
         pdir = self.td / ".claude" / "tmp" / "pending-handoffs"
@@ -489,9 +493,15 @@ class SessionTitlePreservationTest(unittest.TestCase):
         handoff = cwd / "handoff.md"
         handoff.write_text("# Handoff - pricing\n\n**Resume this work.**\n", encoding="utf-8")
         enc = hcw.encode_cwd(os.path.realpath(cwd))
-        (pdir / f"{enc}.path").write_text(str(handoff), encoding="utf-8")
+        sentinel = pdir / f"{enc}.path"
+        sentinel.write_text(str(handoff), encoding="utf-8")
+        mtime_ns = sentinel.stat().st_mtime_ns
         if sidecar is not None:
-            (pdir / f"{enc}.path.title").write_text(json.dumps(sidecar), encoding="utf-8")
+            (pdir / f"{enc}.path.{mtime_ns}.title").write_text(json.dumps(sidecar), encoding="utf-8")
+            # A sidecar for an earlier arming of the same sentinel path must never apply.
+            (pdir / f"{enc}.path.{mtime_ns - 1}.title").write_text(
+                json.dumps({"handoff": str(handoff), "title": "Earlier Arming"}), encoding="utf-8"
+            )
         out = subprocess.run(
             [sys.executable, "-I", str(ROOT / "hooks" / "handoff-load.py"), "--harness", "claude"],
             input=json.dumps({"session_id": "S2", "cwd": str(cwd), "source": "clear"}),
@@ -500,7 +510,9 @@ class SessionTitlePreservationTest(unittest.TestCase):
             env={**os.environ, "HOME": str(self.td)},
             check=True,
         )
-        self.assertFalse((pdir / f"{enc}.path.title").exists())
+        self.assertFalse((pdir / f"{enc}.path.{mtime_ns}.title").exists())
+        for stale in pdir.glob(f"{enc}.path.*.title"):
+            stale.unlink()
         return json.loads(out.stdout)["hookSpecificOutput"]
 
     def test_session_start_sets_title_only_for_its_own_handoff(self):
@@ -532,6 +544,67 @@ class SessionTitlePreservationTest(unittest.TestCase):
             hcw.take_recap_title(sdir)
         self.assertEqual((sdir / "rename_pending").read_text(), "Raw Parts Pricing")
         self.assertFalse(hcw.recap_title_path("SURF-9").exists())
+
+    def test_stale_recap_title_is_dropped(self):
+        os.environ["CMUX_SURFACE_ID"] = "SURF-9"
+        os.environ.pop("TERM_PROGRAM", None)
+        os.environ.pop("HC_TERMINAL_ID", None)
+        sdir = self.td / "data" / "A2"
+        sdir.mkdir(parents=True)
+        with mock.patch.object(hcw, "find_owner_pid", return_value=123), mock.patch.object(
+            hcw, "process_started", return_value="start-1"
+        ):
+            path = hcw.stash_recap_title("SURF-9", "start-1", "Old Title")
+            data = json.loads(path.read_text())
+            data["at"] = time.time() - hcw.RECAP_TITLE_TTL_S - 5
+            path.write_text(json.dumps(data))
+            hcw.take_recap_title(sdir)
+        self.assertFalse((sdir / "rename_pending").exists())
+        self.assertFalse(path.exists())
+
+    def test_recap_still_sends_when_the_title_stash_cannot_be_written(self):
+        sentinel = self.td / "pending.path"
+        with (
+            mock.patch.object(hcw, "write_atomic", side_effect=OSError("disk full")),
+            mock.patch.object(hcw, "send_agy_recap", return_value=True) as m_send,
+        ):
+            self.assertTrue(hcw.deliver_agy_recap_after_clear("A1", "cmux", "S1", 1, "start", sentinel, title="T"))
+        m_send.assert_called_once()
+
+    def test_rename_worker_stops_when_the_plugin_is_disabled(self):
+        sdir = self.td / "data" / "A2"
+        sdir.mkdir(parents=True)
+        (sdir / "rename_pending").write_text("T", encoding="utf-8")
+        hcw.bump_gen(sdir)
+        (sdir / f"timer.{os.getpid()}").touch()
+        Path(os.environ["HARNESS_CACHE_WARMER_CONFIG"]).write_text('{"disabled": true}', encoding="utf-8")
+        with (
+            mock.patch.object(hcw, "flush_seconds", return_value=0),
+            mock.patch.object(hcw, "session_idle", return_value=True),
+            mock.patch.object(hcw, "confirm_input_idle", return_value=True),
+            mock.patch.object(hcw, "last_activity_epoch", return_value=0.0),
+            mock.patch.object(hcw, "deliver_text", return_value=(True, "now")) as m_deliver,
+        ):
+            hcw.run_rename(str(sdir), "agy", "", "", "cmux", "S1", "1", "start")
+        m_deliver.assert_not_called()
+        self.assertFalse((sdir / "rename_pending").exists())
+
+    def test_unreadable_screen_after_autocomplete_is_not_a_send(self):
+        sdir = self.td / "data" / "A2"
+        sdir.mkdir(parents=True)
+        hcw.bump_gen(sdir)
+        (sdir / f"timer.{os.getpid()}").touch()
+        box = "\n".join(["─" * 40, "> /rename T", "─" * 40])
+        with (
+            mock.patch.object(hcw, "type_text", return_value=True),
+            mock.patch.object(hcw, "press_enter", return_value=True),
+            mock.patch.object(hcw, "session_idle", return_value=True),
+            mock.patch.object(hcw, "read_screen", side_effect=[box] + [None] * 10),
+            mock.patch.object(hcw.time, "sleep"),
+        ):
+            sent, _ = hcw.deliver_text("agy", "A2", sdir, "", "cmux", "S1", 0.0, 1, "start", "/rename T", None)
+        self.assertFalse(sent)
+        self.assertFalse((sdir / "pending").exists())
 
     def test_unsent_recap_removes_its_title_stash(self):
         sentinel = self.td / "pending.path"
@@ -576,6 +649,7 @@ class SessionTitlePreservationTest(unittest.TestCase):
         )
         self.assertEqual(hcw._unescape_pbtxt_string(r"hello\nworld\t\u2713"), "hello\nworld\t✓")
         self.assertEqual(hcw.sanitize_session_title("  foo\n\tbar\r\nbaz  "), "foo bar baz")
+        self.assertEqual(hcw.sanitize_session_title("Project  Alpha"), "Project  Alpha")
         long_title = " ".join(f"word{i}" for i in range(60))
         self.assertGreater(len(long_title), 300)
         self.assertEqual(hcw.sanitize_session_title(long_title), long_title)
@@ -615,6 +689,14 @@ class SessionTitlePreservationTest(unittest.TestCase):
         )
         box2, _ = hcw.parse_input_box(stacked)
         self.assertIsNone(box2)
+
+        rule_in_draft = "\n".join(["─" * 40, "❯ /rename Preserved", "─" * 40, "rest of the draft", "─" * 40])
+        self.assertEqual(hcw.parse_input_box(rule_in_draft), (None, False))
+
+        wide_title = "\n".join(["──── 🚀 Launch ─" + "─" * 25, "❯ ", "─" * 41])
+        self.assertEqual(hcw.display_width("──── 🚀 Launch ─" + "─" * 25), 41)
+        box4, _ = hcw.parse_input_box(wide_title)
+        self.assertEqual(box4, [""])
 
         narrow_bottom = "\n".join(["─" * 40, "❯ /rename Useful Title", "  extra", "─" * 12, "─" * 40])
         box3, _ = hcw.parse_input_box(narrow_bottom)

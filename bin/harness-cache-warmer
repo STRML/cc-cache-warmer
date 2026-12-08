@@ -39,6 +39,7 @@ import sqlite3
 import subprocess
 import sys
 import time
+import unicodedata
 import urllib.parse
 import uuid
 from pathlib import Path
@@ -692,7 +693,7 @@ def sanitize_session_title(raw: str) -> str:
     """Normalize a session title into a safe single-line argument for `/rename`, keeping its full length."""
     if not isinstance(raw, str):
         return ""
-    return re.sub(r"[\x00-\x1f\x7f\s]+", " ", raw).strip()
+    return re.sub(r"[\x00-\x1f\x7f]+", " ", raw).strip()
 
 
 def is_usable_session_title(raw: str) -> bool:
@@ -1120,6 +1121,19 @@ def hc_submit(harness: str, sid: str, pane: str, text: str) -> str:
 
 # ---- Screen / input box parsing ----
 
+BG_BAR_RE = re.compile(r"^\s*●\s")
+
+
+def display_width(text: str) -> int:
+    """Terminal columns of `text`: wide characters take two, combining marks none."""
+    width = 0
+    for ch in text:
+        if unicodedata.combining(ch) or ch in "\u200d\ufe0e\ufe0f":
+            continue
+        width += 2 if unicodedata.east_asian_width(ch) in ("W", "F") else 1
+    return width
+
+
 def parse_input_box(screen: str) -> tuple[list[str] | None, bool]:
     """Extract input box lines and whether the lines right above show a spinner.
 
@@ -1150,7 +1164,12 @@ def parse_input_box(screen: str) -> tuple[list[str] | None, bool]:
     if not RULE_RE.match(raw_lines[bot]):
         return None, False
     # Both edges of a real box are drawn at the pane's full width.
-    if len(raw_lines[top].rstrip()) != len(raw_lines[bot].rstrip()):
+    if display_width(raw_lines[top].rstrip()) != display_width(raw_lines[bot].rstrip()):
+        return None, False
+    # Below the box, only agy's background-task bar may sit between rules. Anything else
+    # there could be the rest of a draft cut off by a rule-shaped line.
+    below = raw_lines[bot + 1 : rule_indices[-1]]
+    if any(ln.strip() and not BG_BAR_RE.match(ln) and not RULE_RE.match(ln) for ln in below):
         return None, False
     # A second prompt line directly under a rule above means a second box-shaped region,
     # so the text in the box cannot be read safely.
@@ -1772,7 +1791,16 @@ def deliver_text(
         with session_lock(sdir):
             still_pending = sdir.is_dir() and read_gen(sdir) == my_gen and (sdir / "pending").exists()
         if still_pending:
-            screen2 = read_screen(mux, pane)
+            screen2 = None
+            for _ in range(5):
+                screen2 = read_screen(mux, pane)
+                if screen2 is not None:
+                    break
+                time.sleep(0.2)
+            if screen2 is None:
+                _rollback_unsent()
+                log_line(harness, sid, "error: cannot confirm send")
+                return False, now_iso
             if screen2 is not None:
                 box2, busy2 = parse_input_box(screen2)
                 if box2 is not None and not busy2 and box_holds_exact(box2, text):
@@ -1982,7 +2010,7 @@ def run_clear_handoff(
                 return
             unlink_quiet(pending_marker)
 
-        write_title_sidecar(sentinel_path, handoff_path, preserved_title if harness == "claude" else "")
+        sidecar = write_title_sidecar(sentinel_path, handoff_path, preserved_title if harness == "claude" else "")
         sent, now_iso = deliver_text(
             harness,
             sid,
@@ -1998,6 +2026,8 @@ def run_clear_handoff(
             my_gen=my_gen,
         )
         if not sent:
+            if sidecar is not None:
+                unlink_quiet(sidecar)
             return
         log_line(harness, sid, f"handoff: cleared ({handoff_path})")
         if harness == "agy":
@@ -2016,6 +2046,9 @@ def run_clear_handoff(
         unlink_quiet(timer_marker)
 
 
+RECAP_TITLE_TTL_S = 3600
+
+
 def recap_title_path(pane: str) -> Path:
     return data_dir("agy") / "_recap_title" / re.sub(r"[^A-Za-z0-9_-]", "_", pane)
 
@@ -2026,8 +2059,12 @@ def stash_recap_title(pane: str, owner_start: str, title: str) -> Path | None:
     if not title:
         unlink_quiet(path)
         return None
-    path.parent.mkdir(parents=True, exist_ok=True)
-    write_atomic(path, json.dumps({"owner_start": owner_start, "title": title}))
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        write_atomic(path, json.dumps({"owner_start": owner_start, "title": title, "at": time.time()}))
+    except OSError:
+        unlink_quiet(path)
+        return None
     return path
 
 
@@ -2156,21 +2193,38 @@ def take_recap_title(sdir: Path) -> None:
         return
     unlink_quiet(path)
     owner_start = process_started(find_owner_pid("agy"))
-    title = str(data.get("title") or "") if isinstance(data, dict) else ""
-    if title and owner_start and data.get("owner_start") == owner_start:
+    if not isinstance(data, dict):
+        return
+    title = str(data.get("title") or "")
+    try:
+        fresh = 0 <= time.time() - float(data.get("at") or 0) <= RECAP_TITLE_TTL_S
+    except (TypeError, ValueError):
+        fresh = False
+    if title and fresh and owner_start and data.get("owner_start") == owner_start:
         (sdir / "rename_pending").write_text(title, encoding="utf-8")
 
 
-def write_title_sidecar(sentinel_path: Path, handoff_path: str, title: str) -> None:
-    """Pair the pre-clear title with this sentinel for the SessionStart hook (Claude Code).
+def glob_escape(name: str) -> str:
+    return re.sub(r"([*?\[])", r"[\1]", name)
 
-    Always writes or removes it, so a title from an earlier handoff never survives.
+
+def write_title_sidecar(sentinel_path: Path, handoff_path: str, title: str) -> Path | None:
+    """Pair the pre-clear title with this exact sentinel for the SessionStart hook (Claude Code).
+
+    The name carries the sentinel's mtime, so a sentinel re-armed at the same path never
+    picks up this title. Earlier sidecars for the path are removed first. A write failure
+    only loses the title; it never stops the handoff.
     """
-    sidecar = Path(f"{sentinel_path}.title")
+    for old in sentinel_path.parent.glob(f"{glob_escape(sentinel_path.name)}.*.title"):
+        unlink_quiet(old)
     if not title:
-        unlink_quiet(sidecar)
-        return
-    write_atomic(sidecar, json.dumps({"handoff": handoff_path, "title": title}))
+        return None
+    try:
+        sidecar = Path(f"{sentinel_path}.{sentinel_path.stat().st_mtime_ns}.title")
+        write_atomic(sidecar, json.dumps({"handoff": handoff_path, "title": title}))
+    except OSError:
+        return None
+    return sidecar
 
 
 def run_rename(
@@ -2200,12 +2254,14 @@ def run_rename(
             if not sdir.is_dir() or not still_current(sdir) or not my_gen:
                 return
             title = read_str_file(marker)
-        if not title:
+        if not title or load_config(harness, sid)["disabled"]:
             return
         armed_at = max(time.time(), last_activity_epoch(harness, transcript))
         if not session_idle(harness, sid, sdir, transcript, armed_at, owner_pid, owner_start):
             return
         if not confirm_input_idle(harness, sid, mux, pane):
+            return
+        if load_config(harness, sid)["disabled"]:
             return
         sent, _ = deliver_text(
             harness, sid, sdir, transcript, mux, pane, armed_at, owner_pid, owner_start,
