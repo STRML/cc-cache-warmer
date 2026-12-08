@@ -39,7 +39,6 @@ import sqlite3
 import subprocess
 import sys
 import time
-import unicodedata
 import urllib.parse
 import uuid
 from pathlib import Path
@@ -1121,17 +1120,8 @@ def hc_submit(harness: str, sid: str, pane: str, text: str) -> str:
 
 # ---- Screen / input box parsing ----
 
-BG_BAR_RE = re.compile(r"^\s*●\s")
-
-
-def display_width(text: str) -> int:
-    """Terminal columns of `text`: wide characters take two, combining marks none."""
-    width = 0
-    for ch in text:
-        if unicodedata.combining(ch) or ch in "\u200d\ufe0e\ufe0f":
-            continue
-        width += 2 if unicodedata.east_asian_width(ch) in ("W", "F") else 1
-    return width
+# agy's background-task bar, e.g. "  ● [15:47:02] bun proxy.js running".
+BG_BAR_RE = re.compile(r"^  ● \[\d{2}:\d{2}:\d{2}\] \S")
 
 
 def parse_input_box(screen: str) -> tuple[list[str] | None, bool]:
@@ -1163,8 +1153,13 @@ def parse_input_box(screen: str) -> tuple[list[str] | None, bool]:
     top, bot = pairs[0]
     if not RULE_RE.match(raw_lines[bot]):
         return None, False
-    # Both edges of a real box are drawn at the pane's full width.
-    if display_width(raw_lines[top].rstrip()) != display_width(raw_lines[bot].rstrip()):
+    # A real bottom edge is a plain rule at the pane's full width (the widest plain rule on
+    # screen). A plain top edge matches it; a titled top edge cannot be measured in columns
+    # without knowing how the terminal draws its title, so only the bottom is checked.
+    full = max(len(raw_lines[i].rstrip()) for i in rule_indices if RULE_RE.match(raw_lines[i]))
+    if len(raw_lines[bot].rstrip()) != full:
+        return None, False
+    if RULE_RE.match(raw_lines[top]) and len(raw_lines[top].rstrip()) != full:
         return None, False
     # Below the box, only agy's background-task bar may sit between rules. Anything else
     # there could be the rest of a draft cut off by a rule-shaped line.
@@ -1196,7 +1191,11 @@ def input_text_from_box(box: list[str]) -> str:
 
 
 def box_holds_exact(box: list[str], want: str) -> bool:
-    """True iff box holds exactly `want`, laid out by terminal wrapping only."""
+    """True iff box holds exactly `want`, laid out by terminal wrapping only.
+
+    `want` is normalized like the screen (non-breaking spaces read as spaces).
+    """
+    want = want.replace("\u00a0", " ")
     pos = 0
     for i, s in enumerate(box):
         if len(s) == 0:
@@ -1663,8 +1662,14 @@ def deliver_text(
     next_pings: int | None,
     handoff_meta: str | None = None,
     my_gen: str | None = None,
+    must_confirm: bool = False,
 ) -> tuple[bool, str]:
     """Type `text`, verify read-back (or single-call hc send), press Enter, and commit state.
+
+    `must_confirm` is for slash commands no hook acknowledges (agy `/rename`): a screen that
+    stays unreadable after the first Enter then counts as unsent. Commands a hook consumes
+    (`/clear`, `/compact`) keep the earlier behavior, so an unreadable screen never skips
+    the step that follows them.
 
     All shared state transitions run under session_lock(sdir) gated on `sdir.is_dir()` and
     `read_gen(sdir) == my_gen`, so a superseded worker can never delete a replacement
@@ -1797,7 +1802,7 @@ def deliver_text(
                 if screen2 is not None:
                     break
                 time.sleep(0.2)
-            if screen2 is None:
+            if screen2 is None and must_confirm:
                 _rollback_unsent()
                 log_line(harness, sid, "error: cannot confirm send")
                 return False, now_iso
@@ -2265,7 +2270,7 @@ def run_rename(
             return
         sent, _ = deliver_text(
             harness, sid, sdir, transcript, mux, pane, armed_at, owner_pid, owner_start,
-            f"/rename {title}", None, my_gen=my_gen,
+            f"/rename {title}", None, my_gen=my_gen, must_confirm=True,
         )
         if sent:
             log_line(harness, sid, f"handoff: renamed ({title})")

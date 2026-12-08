@@ -602,9 +602,27 @@ class SessionTitlePreservationTest(unittest.TestCase):
             mock.patch.object(hcw, "read_screen", side_effect=[box] + [None] * 10),
             mock.patch.object(hcw.time, "sleep"),
         ):
-            sent, _ = hcw.deliver_text("agy", "A2", sdir, "", "cmux", "S1", 0.0, 1, "start", "/rename T", None)
+            sent, _ = hcw.deliver_text(
+                "agy", "A2", sdir, "", "cmux", "S1", 0.0, 1, "start", "/rename T", None, must_confirm=True
+            )
         self.assertFalse(sent)
         self.assertFalse((sdir / "pending").exists())
+
+    def test_unreadable_screen_after_clear_still_lets_the_recap_run(self):
+        sdir = self.td / "data" / "A1"
+        sdir.mkdir(parents=True)
+        hcw.bump_gen(sdir)
+        (sdir / f"timer.{os.getpid()}").touch()
+        box = "\n".join(["─" * 40, "> /clear", "─" * 40])
+        with (
+            mock.patch.object(hcw, "type_text", return_value=True),
+            mock.patch.object(hcw, "press_enter", return_value=True),
+            mock.patch.object(hcw, "session_idle", return_value=True),
+            mock.patch.object(hcw, "read_screen", side_effect=[box] + [None] * 10),
+            mock.patch.object(hcw.time, "sleep"),
+        ):
+            sent, _ = hcw.deliver_text("agy", "A1", sdir, "", "cmux", "S1", 0.0, 1, "start", "/clear", None)
+        self.assertTrue(sent)
 
     def test_unsent_recap_removes_its_title_stash(self):
         sentinel = self.td / "pending.path"
@@ -650,6 +668,9 @@ class SessionTitlePreservationTest(unittest.TestCase):
         self.assertEqual(hcw._unescape_pbtxt_string(r"hello\nworld\t\u2713"), "hello\nworld\t✓")
         self.assertEqual(hcw.sanitize_session_title("  foo\n\tbar\r\nbaz  "), "foo bar baz")
         self.assertEqual(hcw.sanitize_session_title("Project  Alpha"), "Project  Alpha")
+        nbsp_cmd = "/rename Project\u00a0Alpha"
+        screen = "\n".join(["─" * 40, f"> {nbsp_cmd}", "─" * 40])
+        self.assertTrue(hcw.box_holds_exact(hcw.parse_input_box(screen)[0], nbsp_cmd))
         long_title = " ".join(f"word{i}" for i in range(60))
         self.assertGreater(len(long_title), 300)
         self.assertEqual(hcw.sanitize_session_title(long_title), long_title)
@@ -690,13 +711,17 @@ class SessionTitlePreservationTest(unittest.TestCase):
         box2, _ = hcw.parse_input_box(stacked)
         self.assertIsNone(box2)
 
-        rule_in_draft = "\n".join(["─" * 40, "❯ /rename Preserved", "─" * 40, "rest of the draft", "─" * 40])
-        self.assertEqual(hcw.parse_input_box(rule_in_draft), (None, False))
+        for hidden in ("rest of the draft", "● hidden draft", "  ● hidden draft"):
+            rule_in_draft = "\n".join(["─" * 40, "❯ /rename Preserved", "─" * 40, hidden, "─" * 40])
+            self.assertEqual(hcw.parse_input_box(rule_in_draft), (None, False), hidden)
 
-        wide_title = "\n".join(["──── 🚀 Launch ─" + "─" * 25, "❯ ", "─" * 41])
-        self.assertEqual(hcw.display_width("──── 🚀 Launch ─" + "─" * 25), 41)
-        box4, _ = hcw.parse_input_box(wide_title)
-        self.assertEqual(box4, [""])
+        for title in ("🚀 Launch", "👩‍💻 Pairing", "❤️ Notes", "1️⃣ First"):
+            wide_title = "\n".join([f"──── {title} ─" + "─" * 20, "❯ ", "─" * 41])
+            box4, _ = hcw.parse_input_box(wide_title)
+            self.assertEqual(box4, [""], title)
+
+        short_bottom = "\n".join(["─" * 41, "❯ /rename Preserved", "─" * 30, "more", "─" * 41])
+        self.assertEqual(hcw.parse_input_box(short_bottom), (None, False))
 
         narrow_bottom = "\n".join(["─" * 40, "❯ /rename Useful Title", "  extra", "─" * 12, "─" * 40])
         box3, _ = hcw.parse_input_box(narrow_bottom)
