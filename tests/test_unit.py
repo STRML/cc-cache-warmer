@@ -3,6 +3,7 @@ import importlib.util
 import json
 import os
 import signal
+import sqlite3
 import tempfile
 import time
 import unittest
@@ -138,6 +139,32 @@ class ScreenParsingTest(unittest.TestCase):
         s_modal = "\n".join(["─" * 40, "Allow run_command?", "[1] Yes  [2] No", "─" * 40])
         box, _ = hcw.parse_input_box(s_modal)
         self.assertIsNone(box)
+
+    def test_claude_renamed_titled_top_border(self):
+        s_titled = "\n".join(
+            [
+                "● Done.",
+                "──────────────────────────── My Preserved Claude Title ─",
+                "❯ ",
+                "─" * 56,
+                "  auto mode on",
+            ]
+        )
+        box, busy = hcw.parse_input_box(s_titled)
+        self.assertEqual(box, [""])
+        self.assertFalse(busy)
+        self.assertEqual(hcw.input_text_from_box(box), "")
+
+        s_titled_draft = "\n".join(
+            [
+                "──────────────────────────── My Preserved Claude Title ─",
+                "❯ draft text",
+                "─" * 56,
+            ]
+        )
+        box2, busy2 = hcw.parse_input_box(s_titled_draft)
+        self.assertEqual(box2, ["draft text"])
+        self.assertFalse(busy2)
 
 
 class AgyTranscriptAndStateTest(unittest.TestCase):
@@ -428,6 +455,200 @@ class AgyTranscriptAndStateTest(unittest.TestCase):
             ok3 = hcw.deliver_agy_recap_after_clear("A1", "cmux", "S1", 123, "start", sentinel)
         self.assertFalse(ok3)
         m_type3.assert_not_called()
+
+
+class SessionTitlePreservationTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.td = Path(self.tmp.name)
+        self.old_env = os.environ.copy()
+        os.environ["HOME"] = str(self.td)
+        os.environ["HARNESS_CACHE_WARMER_CONFIG"] = str(self.td / "missing-config.json")
+        os.environ["HARNESS_CACHE_WARMER_DATA"] = str(self.td / "data")
+        os.environ.pop("ANTIGRAVITY_APP_DATA_DIR", None)
+
+    def tearDown(self):
+        os.environ.clear()
+        os.environ.update(self.old_env)
+        self.tmp.cleanup()
+
+    def test_unescape_pbtxt_and_sanitize(self):
+        self.assertEqual(
+            hcw._unescape_pbtxt_string(r'Fix \"copy-if-absent\" \342\200\224 merge\\sync'),
+            'Fix "copy-if-absent" — merge\\sync',
+        )
+        self.assertEqual(hcw._unescape_pbtxt_string(r"hello\nworld\t\u2713"), "hello\nworld\t✓")
+        self.assertEqual(hcw.sanitize_session_title("  foo\n\tbar\r\nbaz  "), "foo bar baz")
+        long_title = "word " * 40
+        sanitized = hcw.sanitize_session_title(long_title)
+        self.assertLessEqual(len(sanitized), hcw.MAX_SESSION_TITLE_CHARS)
+        self.assertFalse(sanitized.endswith(" "))
+
+    def test_agy_title_from_pbtxt_and_sqlite_fallback(self):
+        app_dir = self.td / ".agy-sigint" / ".gemini" / "antigravity-cli"
+        ann_dir = app_dir / "annotations"
+        ann_dir.mkdir(parents=True)
+        tpath = app_dir / "brain" / "conv-pbtxt" / ".system_generated" / "logs" / "transcript.jsonl"
+        tpath.parent.mkdir(parents=True)
+        tpath.write_text("", encoding="utf-8")
+
+        (ann_dir / "conv-pbtxt.pbtxt").write_text(
+            'pinned: true\ntitle:"AI Swarm \\"Deslop\\" & Chaos"\n',
+            encoding="utf-8",
+        )
+        self.assertEqual(hcw.agy_session_title("conv-pbtxt", str(tpath)), 'AI Swarm "Deslop" & Chaos')
+
+        # Fallback to conversation_summaries.db when pbtxt is missing.
+        db_path = app_dir / "conversation_summaries.db"
+        con = sqlite3.connect(str(db_path))
+        con.execute("CREATE TABLE conversation_summaries (conversation_id TEXT PRIMARY KEY, title TEXT)")
+        con.execute("INSERT INTO conversation_summaries VALUES (?, ?)", ("conv-db", "Triage Command"))
+        con.commit()
+        con.close()
+
+        tpath2 = app_dir / "brain" / "conv-db" / ".system_generated" / "logs" / "transcript.jsonl"
+        self.assertEqual(hcw.agy_session_title("conv-db", str(tpath2)), "Triage Command")
+
+    def test_claude_title_prefers_custom_over_ai_title(self):
+        tpath = self.td / "claude.jsonl"
+        records = [
+            {"type": "ai-title", "aiTitle": "Auto Initial Name", "sessionId": "S1"},
+            {"type": "user", "message": {"role": "user", "content": "hi"}},
+            {"type": "custom-title", "customTitle": "alpha-msa", "sessionId": "S1"},
+            {"type": "ai-title", "aiTitle": "Later Auto Name", "sessionId": "S1"},
+        ]
+        tpath.write_text("\n".join(json.dumps(r) for r in records) + "\n", encoding="utf-8")
+        self.assertEqual(hcw.claude_session_title(str(tpath)), "alpha-msa")
+
+        # Without custom-title, latest ai-title wins.
+        tpath2 = self.td / "claude-ai.jsonl"
+        records2 = [
+            {"type": "ai-title", "aiTitle": "First Auto", "sessionId": "S2"},
+            {"type": "ai-title", "aiTitle": "[CcDe] script safety tests", "sessionId": "S2"},
+        ]
+        tpath2.write_text("\n".join(json.dumps(r) for r in records2) + "\n", encoding="utf-8")
+        self.assertEqual(hcw.claude_session_title(str(tpath2)), "[CcDe] script safety tests")
+
+    def test_resolve_preserved_title_filters_poisoned_and_falls_back_to_handoff(self):
+        app_dir = self.td / ".gemini" / "antigravity-cli"
+        ann_dir = app_dir / "annotations"
+        ann_dir.mkdir(parents=True)
+        tpath = app_dir / "brain" / "conv-1" / ".system_generated" / "logs" / "transcript.jsonl"
+        handoff = self.td / "handoff.md"
+        handoff.write_text("# Handoff — parts manual followups\n\n## Next steps\n1. ship\n", encoding="utf-8")
+
+        # Poisoned pre-clear title falls back to handoff topic.
+        for bad in (
+            "Cache-Warmer Handoff Recap",
+            "Cache Warmer Handoff Recap",
+            "[cache-warmer] Handoff auto-loaded",
+            "New Conversation",
+        ):
+            (ann_dir / "conv-1.pbtxt").write_text(f'title:"{bad}"\n', encoding="utf-8")
+            self.assertEqual(
+                hcw.resolve_preserved_title("agy", "conv-1", str(tpath), str(handoff)),
+                "parts manual followups",
+                msg=f"bad={bad}",
+            )
+
+        # Real pre-clear title (even mentioning "handoff" in a real repo task) is preserved.
+        (ann_dir / "conv-1.pbtxt").write_text('title:"Fixing Agy Auto Handoff Resume"\n', encoding="utf-8")
+        self.assertEqual(
+            hcw.resolve_preserved_title("agy", "conv-1", str(tpath), str(handoff)),
+            "Fixing Agy Auto Handoff Resume",
+        )
+
+    def test_deliver_agy_recap_with_title_renames_before_recap(self):
+        os.environ["HARNESS_CACHE_WARMER_SETTLE"] = "0.02"
+        sentinel = self.td / "pending.path"
+        sentinel.write_text("/tmp/handoff.md", encoding="utf-8")
+        title = "AI Swarm Deslop and Chaos Integration"
+        rename_cmd = f"/rename {title}"
+        empty_screen = "\n".join(["─" * 50, "> ", "─" * 50])
+        rename_screen = "\n".join(["─" * 50, f"> {rename_cmd}", "─" * 50])
+        recap_screen = "\n".join(["─" * 50, f"> {hcw.HANDOFF_RECAP_PROMPT}", "─" * 50])
+
+        with (
+            mock.patch.object(hcw, "process_started", return_value="start"),
+            mock.patch.object(
+                hcw,
+                "read_screen",
+                side_effect=[
+                    empty_screen,   # wait /clear empty
+                    empty_screen,   # wait /clear settle
+                    rename_screen,  # exact read-back for /rename
+                    empty_screen,   # /rename slash re-check (already submitted)
+                    empty_screen,   # wait /rename empty
+                    empty_screen,   # wait /rename settle
+                    recap_screen,   # exact read-back for recap
+                ],
+            ),
+            mock.patch.object(hcw, "type_text", return_value=True) as m_type,
+            mock.patch.object(hcw, "press_enter", return_value=True) as m_enter,
+        ):
+            ok = hcw.deliver_agy_recap_after_clear("A1", "cmux", "S1", 123, "start", sentinel, title=title)
+        self.assertTrue(ok)
+        self.assertEqual(
+            [c.args for c in m_type.call_args_list],
+            [("cmux", "S1", rename_cmd), ("cmux", "S1", hcw.HANDOFF_RECAP_PROMPT)],
+        )
+        self.assertEqual(m_enter.call_count, 2)
+
+        # If a draft appears while settling after /rename, abort before sending recap.
+        draft_screen = "\n".join(["─" * 50, "> user returned", "─" * 50])
+        with (
+            mock.patch.object(hcw, "process_started", return_value="start"),
+            mock.patch.object(
+                hcw,
+                "read_screen",
+                side_effect=[
+                    empty_screen,
+                    empty_screen,
+                    rename_screen,
+                    empty_screen,
+                    empty_screen,
+                    draft_screen,
+                ],
+            ),
+            mock.patch.object(hcw, "type_text", return_value=True) as m_type2,
+            mock.patch.object(hcw, "press_enter", return_value=True) as m_enter2,
+        ):
+            ok2 = hcw.deliver_agy_recap_after_clear("A1", "cmux", "S1", 123, "start", sentinel, title=title)
+        self.assertFalse(ok2)
+        m_type2.assert_called_once_with("cmux", "S1", rename_cmd)
+        self.assertEqual(m_enter2.call_count, 1)
+
+    def test_deliver_claude_rename_after_clear(self):
+        os.environ["HARNESS_CACHE_WARMER_SETTLE"] = "0.02"
+        title = "alpha-msa"
+        rename_cmd = f"/rename {title}"
+        empty_screen = "\n".join(["─" * 50, "❯ ", "─" * 50])
+        rename_screen = "\n".join(["─" * 50, f"❯ {rename_cmd}", "─" * 50])
+
+        with (
+            mock.patch.object(hcw, "process_started", return_value="start"),
+            mock.patch.object(
+                hcw,
+                "read_screen",
+                side_effect=[empty_screen, empty_screen, rename_screen, empty_screen],
+            ),
+            mock.patch.object(hcw, "type_text", return_value=True) as m_type,
+            mock.patch.object(hcw, "press_enter", return_value=True) as m_enter,
+        ):
+            ok = hcw.deliver_claude_rename_after_clear("S1", "cmux", "SURF-1", 123, "start", title)
+        self.assertTrue(ok)
+        m_type.assert_called_once_with("cmux", "SURF-1", rename_cmd)
+        m_enter.assert_called_once_with("cmux", "SURF-1")
+
+        # hc terminal uses single-call hc_submit.
+        with (
+            mock.patch.object(hcw, "process_started", return_value="start"),
+            mock.patch.object(hcw, "read_screen", side_effect=[empty_screen, empty_screen]),
+            mock.patch.object(hcw, "hc_submit", return_value="ok") as m_hc,
+        ):
+            ok_hc = hcw.deliver_claude_rename_after_clear("S1", "hc", "t7", 123, "start", title)
+        self.assertTrue(ok_hc)
+        m_hc.assert_called_once_with("claude", "S1", "t7", rename_cmd)
 
 
 class DeliverConcurrencyTest(unittest.TestCase):

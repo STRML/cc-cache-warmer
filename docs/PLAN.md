@@ -8,9 +8,10 @@ Keep an idle Claude Code or Antigravity (`agy`) session's prompt cache warm for 
 Stop hook ──▶ kill old timer
               ├─ handoff_pending exists? ──▶ spawn clear-handoff worker:
               │                              wait 2 s, verify fresh sentinel + non-empty handoff,
+              │                              read pre-clear session title,
               │                              guards pass? ─▶ type /clear
-              │                                (Claude: SessionStart loads immediately;
-              │                                 agy: wait for empty box ─▶ send read-only recap prompt so SessionStart loads & waits)
+              │                                (Claude: SessionStart loads immediately, then /rename <title>;
+              │                                 agy: wait for empty box ─▶ /rename <title> ─▶ send read-only recap prompt)
               └─ otherwise ──▶ spawn timer:
                                wait 2 s for transcript flush, check min_tokens (+ TTL on Claude),
                                sleep(delay) ─▶ guards pass? ─▶ re-read config:
@@ -35,6 +36,7 @@ SessionStart ──▶ hooks/handoff-load.py atomically claims ~/.claude/tmp/pen
 - **Config file + env overrides:** `~/.config/harness-cache-warmer/config.json` (or `$HARNESS_CACHE_WARMER_CONFIG`), re-read when timers fire so flipping `action: "compact" | "handoff"` takes effect on running sessions. Precedence: `HARNESS_CACHE_WARMER_*` env > legacy `CC_CACHE_WARMER_*` / `AGY_AUTO_COMPACT_*` env > `config[harness]` > `config` top-level > harness defaults.
 - **Vendored handoff without submodule traps or plugin collisions:** `vendor/cc-clear-handoff/commands/clear-handoff.md` is tracked directly (refreshed via `scripts/sync-handoff.sh`). No duplicate `/clear-handoff` slash command and no `register.ts` interactive modal. `hooks/handoff-load.py` uses atomic `os.rename` to claim sentinels so it coexists cleanly with an installed `cc-clear-handoff` plugin.
 - **Safe auto-clear on idle handoff:** after the handoff turn finishes, `Stop` verifies a fresh (`mtime >= armed_since - 1s`) sentinel pointing to a non-empty file before typing `/clear`. It never auto-submits `Resume from <path>` while idle.
+- **Session title preservation across `/clear`:** before typing `/clear`, the worker reads the pre-clear session title (`annotations/<id>.pbtxt` with read-only `conversation_summaries.db` fallback on `agy`; latest `custom-title` then `ai-title` in the transcript JSONL on Claude Code), ignores generic or previously poisoned `Cache-Warmer Handoff...` titles (falling back to the handoff's `# Handoff — <topic>` H1), and restores it via `/rename <title>` once `/clear` settles. On `agy`, `/rename` runs before the read-only recap prompt so `GenerateConversationTitle` skips auto-naming. `RULE_RE` also matches Claude Code's titled top border (`──── Title ─`) so renamed sessions remain readable.
 - **Terminal selection:** `TERM_PROGRAM` names `tmux` or `herdr`, else `HC_TERMINAL_ID` selects `hc`, else `CMUX_SURFACE_ID` selects `cmux`.
 - **Input-box verification:** walks horizontal-rule pairs bottom-up, matches `❯` (Claude) or `>` (`agy`), rejects screens with a braille spinner in the 4 lines above the box, requires empty box twice across `SETTLE` (1 s), and verifies exact wrapped read-back before Enter (`hc send` pastes and submits in one call).
 - **agy filtering:** skips subagents (`parentConversationId`, `rootConversationId != conversationId`, worktree path, non-user transcript head, swarm worker roster), waiting swarm coordinators, `USER_CANCELED`/`ERROR`, and `fullyIdle: false`. `CHECKPOINT` resets measured `context_tokens` to `0`. `handoff-load.py` skips `agy` subagents/swarm workers so they never steal the parent's sentinel.
@@ -97,3 +99,5 @@ SessionStart ──▶ hooks/handoff-load.py atomically claims ~/.claude/tmp/pen
 | 52 | live config toggle from `compact` to `handoff` while timer sleeps | re-reads `config.json` at fire time, runs handoff | requires restarting sessions | log `handoff` |
 | 53 | `hc send` held on a draft, then you send a prompt | prompt kills timer, whose TERM handler kills the held `hc send` | ping lands in your active turn and resets count | no send |
 | 54 | `hc send` held longer than `HC_HOLD` (5 s) | kills `hc send`, drops ping | held send submits into a later turn | log `abort: hc send held` |
+| 55 | Claude Code handoff on a titled session (`custom-title` / `ai-title`) | restores pre-clear title via `/rename <title>` after `/clear` settles | title lost on `/clear` | log `handoff: renamed (<title>)` |
+| 56 | `agy` handoff on a titled session (`annotations/<id>.pbtxt` / `conversation_summaries.db`) | sends `/rename <title>` after `/clear` and before recap prompt (falling back to handoff topic if missing/poisoned) | `agy` auto-titler renames session to `Cache-Warmer Handoff...` | log `handoff: renamed (<title>)` then `handoff: loaded recap` |
